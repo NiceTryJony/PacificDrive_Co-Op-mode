@@ -7,7 +7,9 @@
 #include "Game/UFunctionCall.h"
 #include "Networking/Net.h"
 
+#include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <map>
 #include <string>
 #include <vector>
@@ -51,7 +53,10 @@ namespace GateSync
             auto name = (*shape)->GetName();
             auto pos = name.rfind(STR('_'));
             if (pos == name.npos) return -1;
-            try { return std::stoi(name.substr(pos + 1)); } catch (...) { return -1; }
+            const wchar_t* digits = name.c_str() + pos + 1;
+            wchar_t* end = nullptr;
+            long index = std::wcstol(digits, &end, 10); // from_chars не принимает wchar_t
+            return end != digits ? static_cast<int>(index) : -1;
         }
 
         struct Leg
@@ -127,7 +132,10 @@ namespace GateSync
             auto colon = item.find(':');
             if (colon == item.npos) continue;
             int index = -1, state = 0;
-            try { index = std::stoi(item.substr(0, colon)); state = std::stoi(item.substr(colon + 1)); } catch (...) { continue; }
+            const char* text = item.data();
+            if (std::from_chars(text, text + colon, index).ec != std::errc{} ||
+                std::from_chars(text + colon + 1, text + item.size(), state).ec != std::errc{})
+                continue;
             if (index >= 0 && state > 0 && state <= Explicit) wanted[index] = state;
         }
         if (wanted != g_wanted) Output::send<LogLevel::Verbose>(STR("[Gate] получено от напарника: отрезков {} ({})\n"), wanted.size(), std::wstring(value.begin(), value.end())); // ASCII

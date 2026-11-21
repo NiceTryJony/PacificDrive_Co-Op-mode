@@ -12,6 +12,7 @@
 #include "Sync/PassengerSync.h"
 #include "Sync/TrunkSync.h"
 
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <filesystem>
@@ -38,8 +39,9 @@ namespace Diag
 
         float to_float(const std::string& text)
         {
-            try { return std::stof(text); }
-            catch (...) { return NAN; }
+            float value = NAN; // пусто или не число — NAN, как раньше
+            std::from_chars(text.data(), text.data() + text.size(), value);
+            return value;
         }
 
         // FindFirstOf обходит все объекты игры, а Diag спрашивает каждую секунду ([Perf] Diag пики 2,7 мс)

@@ -55,7 +55,8 @@ namespace Guard
         unsigned long code = 0;
         try
         {
-            ok = detail::seh_call([](void* c) { (*static_cast<Fn*>(c))(); }, const_cast<Fn*>(&f));
+            Fn& fn = f; // f — именованная ссылка (lvalue), const_cast не нужен
+            ok = detail::seh_call([](void* c) { (*static_cast<Fn*>(c))(); }, &fn);
             if (!ok) code = detail::g_code;
         }
         catch (...)

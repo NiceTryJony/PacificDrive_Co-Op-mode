@@ -13,8 +13,23 @@
 
 namespace Items
 {
-    using namespace RC;
-    using namespace RC::Unreal;
+    // SF.7: только нужные имена, а не всё пространство RC::Unreal каждому, кто включает Items.h
+    using RC::StringType;
+    using RC::Unreal::CastField;
+    using RC::Unreal::EFieldIterationFlags;
+    using RC::Unreal::FArrayProperty;
+    using RC::Unreal::FAssetData;
+    using RC::Unreal::FName;
+    using RC::Unreal::FNAME_Add;
+    using RC::Unreal::FObjectProperty;
+    using RC::Unreal::FProperty;
+    using RC::Unreal::TFieldRange;
+    using RC::Unreal::UAssetRegistry;
+    using RC::Unreal::UAssetRegistryHelpers;
+    using RC::Unreal::UFunctionCall;
+    using RC::Unreal::UObject;
+    namespace UObjectGlobals = RC::Unreal::UObjectGlobals;
+    using RC::Unreal::property;
 
     struct RawArray // TArray<UObject*> в памяти игры
     {

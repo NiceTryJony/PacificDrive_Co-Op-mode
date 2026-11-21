@@ -210,11 +210,7 @@ namespace ZoneLoad
     int32_t current_slot()
     {
         int32_t slot = 0;
-        if (FILE* f = _wfopen(SlotFile.c_str(), L"r"))
-        {
-            if (fscanf_s(f, "%d", &slot) != 1) slot = 0;
-            fclose(f);
-        }
+        if (std::ifstream in(SlotFile); !(in >> slot)) slot = 0; // нет файла или не число
         return slot >= FirstSlot && slot <= LastSlot ? slot : 0;
     }
 
@@ -232,12 +228,8 @@ namespace ZoneLoad
         for (int32_t slot = FirstSlot; slot <= LastSlot; ++slot)
         {
             if (std::filesystem::exists(ZoneSave::slot_path(slot))) continue;
-            if (FILE* f = _wfopen(SlotFile.c_str(), L"w"))
-            {
-                fprintf(f, "%d\n", slot);
-                fclose(f);
+            if (std::ofstream out(SlotFile); out << slot << '\n')
                 return slot;
-            }
             return 0;
         }
         return 0;
