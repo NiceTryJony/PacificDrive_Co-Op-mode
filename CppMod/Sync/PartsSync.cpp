@@ -272,11 +272,7 @@ namespace PartsSync
         std::set<std::string> g_health_seen;              // Client: «больше, чем у Host» замечено прошлым опросом (дребезг)
         std::map<std::string, std::string> g_health_reported; // Client: какое здоровье уже отправлено Host-у
 
-        uint64_t now_ms()
-        {
-            using namespace std::chrono;
-            return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        }
+        using RC::Unreal::Cached::now_ms;
 
         bool asked_recently(const std::string& tag)
         {
@@ -519,8 +515,22 @@ namespace PartsSync
         }
 
         // Записать присланные уровни деталям, которые уже стоят (пока слот ещё меняется — ждём). Совпадение проверяет следующий опрос
+        // Игра пересчитывает кэш топлива/заряда машины (GetAggregateFuel, шкала, расход) только из Set Fuel / Set Battery своих компонентов;
+        // SetItemProperty мимо них кэш не трогает — без этого вызова записанный уровень в бак попал, а шкала и расход остались старыми
+        void refresh_aggregates(bool fuel, bool battery)
+        {
+            static Cached::First manager{STR("BP_CarManager_C")};
+            auto* m = manager.get();
+            if (!m) return;
+            if (fuel)
+                if (UFunctionCall fn(m, STR("UpdateAggregateFuel")); fn) fn.call();
+            if (battery)
+                if (UFunctionCall fn(m, STR("UpdateAggregateBattery")); fn) fn.call();
+        }
+
         void apply_levels(const std::map<std::string, Slot>& slots, bool is_host)
         {
+            bool wrote_fuel = false, wrote_battery = false;
             for (auto it = g_levels_wanted.begin(); it != g_levels_wanted.end();)
             {
                 const auto& [tag, want] = *it;
@@ -561,11 +571,13 @@ namespace PartsSync
                 for (auto& [spec, value] : todo)
                 {
                     bool ok = ItemProps::write(slot->second.instance, ItemProps::Specs[spec], std::format("{}", value));
+                    if (ok) (spec == 1 ? wrote_fuel : wrote_battery) = true;
                     if (want.log || !ok)
                         Output::send<LogLevel::Verbose>(STR("[PartsSync] {}: {} → {}{}\n"), wide(tag), wide(ItemProps::Specs[spec].Field), value, ok ? STR("") : STR(" (игра не приняла)"));
                 }
                 ++it;
             }
+            if (wrote_fuel || wrote_battery) refresh_aggregates(wrote_fuel, wrote_battery);
         }
     } // namespace
 

@@ -35,7 +35,7 @@ namespace Diag
         constexpr uint64_t PollMs = 1000;
         constexpr float LevelStep = 1.0f; // топливо/заряд в единицах игры (макс 35–75): мельче — шум расхода
 
-        uint64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+        using RC::Unreal::Cached::now_ms;
 
         float to_float(const std::string& text)
         {
@@ -581,7 +581,7 @@ namespace Diag
         auto now = now_ms();
         if (g_perf_last_ms == 0) g_perf_last_ms = now;
         if (now - g_perf_last_ms < 10'000) return;
-        static const char* names[PerfCount] = {"Net", "Presence", "Car", "Passenger", "Loot", "Door", "Systems", "Garage", "Parts", "Trunk", "Diag", "PassSave", "Status", "Quirk", "Anchor", "Zone", "HudFeed"};
+        static const char* names[PerfCount] = {"Net", "Presence", "Car", "Passenger", "Loot", "Door", "Systems", "Garage", "Parts", "Trunk", "Diag", "PassSave", "Status", "Quirk", "Anchor", "Zone", "HudFeed", "World"};
         std::string line;
         double total = 0;
         for (int i = 0; i < PerfCount; ++i)

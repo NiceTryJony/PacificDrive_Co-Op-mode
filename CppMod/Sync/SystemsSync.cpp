@@ -33,11 +33,7 @@ namespace SystemsSync
         int g_attempts = 0;
         uint64_t g_last_poll_ms = 0, g_last_percent_ms = 0;
 
-        uint64_t now_ms()
-        {
-            using namespace std::chrono;
-            return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        }
+        using RC::Unreal::Cached::now_ms;
 
         UObject* car_manager() { static Cached::First f{STR("BP_CarManager_C")}; return f.get(); }
 

@@ -75,11 +75,7 @@ namespace PassengerSync
         uint64_t g_last_guard_ms = 0, g_last_exit_ms = 0;
         int g_guard_attempts = 0;
 
-        uint64_t now_ms()
-        {
-            using namespace std::chrono;
-            return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        }
+        using RC::Unreal::Cached::now_ms;
 
         Axes axes(float pitch, float yaw, float roll)
         {

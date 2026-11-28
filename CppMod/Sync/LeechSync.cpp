@@ -41,7 +41,7 @@ namespace LeechSync
             float Pitch, Yaw, Roll;
         };
 
-        uint64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+        using RC::Unreal::Cached::now_ms;
 
         bool is_leech(UObject* actor) { return actor->GetClassPrivate()->GetName().starts_with(STR("BP_Hazard_Leech")); }
 

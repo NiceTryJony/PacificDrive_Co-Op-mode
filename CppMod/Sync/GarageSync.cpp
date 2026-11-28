@@ -3,6 +3,7 @@
 #include <DynamicOutput/DynamicOutput.hpp>
 #include <Unreal/UObjectGlobals.hpp>
 
+#include "Game/Cached.h"
 #include "Game/UFunctionCall.h"
 #include "Networking/Net.h"
 
@@ -44,11 +45,7 @@ namespace GarageSync
         std::map<Key, uint8_t> g_reported; // Client: что уже отправлено Host-у
         std::map<Key, float> g_last_position; // положение двери на прошлом опросе: изменилось — дверь едет, не форсируем
 
-        uint64_t now_ms()
-        {
-            using namespace std::chrono;
-            return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        }
+        using RC::Unreal::Cached::now_ms;
 
         Key location_of(UObject* door)
         {

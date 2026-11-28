@@ -1,0 +1,72 @@
+set(TARGET PacificDriveCoop)
+
+# ENet 1.3.18 (CppMod/deps/enet) собираем сами: его CMakeLists требует CMake < 3.5, а у нас 4.x
+add_library(enet STATIC
+    deps/enet/callbacks.c
+    deps/enet/compress.c
+    deps/enet/host.c
+    deps/enet/list.c
+    deps/enet/packet.c
+    deps/enet/peer.c
+    deps/enet/protocol.c
+    deps/enet/win32.c
+)
+# SYSTEM: предупреждения из заголовков ENet не попадают в сборку мода; /w — чужой код, его предупреждения не наши
+target_include_directories(enet SYSTEM PUBLIC deps/enet/include)
+target_compile_options(enet PRIVATE /w)
+target_link_libraries(enet PUBLIC ws2_32 winmm)
+
+add_library(${TARGET} SHARED
+    dllmain.cpp
+    ZoneSaves.cpp
+    ModOverlay.cpp
+    Networking/Net.cpp
+    Sync/Presence.cpp
+    Sync/CarSync.cpp
+    Sync/PassengerSync.cpp
+    Sync/LootSync.cpp
+    Sync/DoorSync.cpp
+    Sync/SystemsSync.cpp
+    Sync/GarageSync.cpp
+    Sync/PartsSync.cpp
+    Sync/TrunkSync.cpp
+    Sync/Diag.cpp
+    Sync/ZoneTrace.cpp
+    Sync/QuirkSync.cpp
+    Sync/AnchorSync.cpp
+    Sync/RadioSync.cpp
+    Sync/HeapGuard.cpp
+    Sync/HudFeed.cpp
+    Sync/DriveProbe.cpp
+    Sync/WeatherSync.cpp
+    Sync/GateSync.cpp
+    Sync/WorldItemSync.cpp
+    Sync/LeechSync.cpp
+    Sync/StatusFile.cpp
+    Sync/Notify.cpp
+    Sync/PassengerSaveSync.cpp
+    Game/ItemProps.cpp
+    Game/ObjectDump.cpp
+    Game/StatusOverlay.cpp
+    Game/SaveFile.cpp
+    Game/SaveInventory.cpp
+    Game/SaveObjects.cpp
+)
+
+target_include_directories(${TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# C++23 и /utf-8 приходят от UE4SS (PUBLIC); стандарт пишем явно, чтобы мод не зависел от того, что выставит UE4SS
+target_compile_features(${TARGET} PRIVATE cxx_std_23)
+# /W4 — только для кода мода: заголовки в <...> (UE4SS, fmt, ENet, std) считаются внешними и молчат
+target_compile_options(${TARGET} PRIVATE /W4 /external:anglebrackets /external:W0)
+# Мод — конечная DLL, с ним никто не линкуется: зависимости не нужно отдавать дальше
+target_link_libraries(${TARGET} PRIVATE UE4SS enet user32 gdi32)
+
+# Сразу кладём собранный мод в игру; пустое значение (-DPDC_GAME_MODS=) — не копировать
+set(PDC_GAME_MODS "V:/GAMES/PacificDrive/Pacific Drive (2024)/Pacific Drive/PenDriverPro/Binaries/Win64/ue4ss/Mods"
+    CACHE PATH "Папка ue4ss/Mods игры, куда копируется собранный мод; пусто — не копировать")
+if(PDC_GAME_MODS)
+    add_custom_command(TARGET ${TARGET} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${PDC_GAME_MODS}/${TARGET}/dlls"
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:${TARGET}> "${PDC_GAME_MODS}/${TARGET}/dlls/main.dll"
+    )
+endif()

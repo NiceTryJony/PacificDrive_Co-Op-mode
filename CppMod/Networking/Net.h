@@ -44,12 +44,19 @@ namespace Net
         bool heap_test = false;
         // Client, сидя в машине, шлёт Host-у свой газ и руль (DriveInput) — Host ведёт машину по ним. По умолчанию выключено (coop.ini: client_drive=1)
         bool client_drive = false;
+        // Реестр объектов зоны (WorldSync, ARCH_PLAN В5): генераторы через общий пакет WorldState; 0 — старая логика AnchorSync (coop.ini: world_sync)
+        bool world_sync = true;
         // Предмет в руке собеседника: показывать его работу (насадки, пламя, плазма, вращение), а не только корпус (coop.ini: hand_fx=0 — только модель)
         bool hand_fx = false; // по умолчанию выкл: огоньки и насадки по частям вставали криво (2026-11-19), показываем модель
         // Размер предмета в руке куклы (1 = как в игре; coop.ini: hand_scale)
         float hand_scale = 0.5f;
         // Разведка 4б (DriveProbe): подмена оси газа/руля у машины Host; оба 0 — выключено (coop.ini: drive_probe_throttle, drive_probe_steer)
         float drive_probe_throttle = 0, drive_probe_steer = 0;
+        // Запись принятых пакетов в coop/rec/<роль>_<время>.bin (coop.ini: net_record=1) и воспроизведение такой записи вместо сети
+        // (net_replay=<файл в coop/rec>) — проверка без второго ПК, docs/design/ARCH_PLAN.md А1/А3. Читаются только при запуске игры
+        bool net_record = false;
+        std::string net_replay;
+        std::filesystem::path rec_dir; // coop/rec рядом с coop.ini
     };
 
     struct Events

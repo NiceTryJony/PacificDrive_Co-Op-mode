@@ -12,7 +12,7 @@ namespace Coop
 {
     constexpr uint16_t DefaultPort = 47777;
     // Версия протокола уходит в ENet connect(data): Host отклоняет несовпавшую. Менять при любом изменении формата пакетов
-    constexpr uint32_t ProtocolVersion = 6;
+    constexpr uint32_t ProtocolVersion = 10; // 10: GarageUpgrades; 9: UpgradeNodes; 8: WorldHello; 7: WorldState (реестр зоны)
     // Классы приоритета = каналы ENet (у каждого свой порядок доставки: застрявший пакет не держит остальные)
     enum Priority : uint8_t
     {
@@ -75,6 +75,11 @@ namespace Coop
         GeneratorBroken = 49, // оба: плазменный генератор в этой точке сломан (AnchorBody) — сломать у себя (поломка при появлении — случай, при сборе — всегда)
         LeechAction = 55, // Client→Host: u16 номер пиявки Host, u8 действие (LeechKnockOff / LeechKill) — Client сделал это с марионеткой, Host повторяет у своей
         HandItem = 54,    // оба: что у отправителя в руке (PartBody: тег "hand", значение — путь меша BaseMesh предмета; пусто — рука пуста) — у куклы показываем меш
+        WorldState = 56,  // оба: объект реестра зоны сменил состояние (WorldStateBody), docs/sync/WORLD_REGISTRY.md — изменить у себя
+        ReconcileDigest = 57, // Host→Client раз в 5 с: u16 число клеток, затем ReconcileCellSum — сводка реестра в шаре R (ARCH_PLAN Р1б; разбор у Client — Р1в)
+        WorldHello = 58,  // Client→Host: карта зоны у меня загружена, пришли состояние всех объектов реестра заново (без тела; ARCH_PLAN З6.2)
+        UpgradeNodes = 59, // Host→Client: текст «имя узла графа исследований:флаги\n» (1 — открыт, 2 — куплен); Client доводит свои узлы до тех же (UpgradeSync)
+        GarageUpgrades = 60, // Host→Client: текст «актёр станции|эффект UP_Garage_*;…\n» — установленные улучшения станций гаража (GarageUpgradeSync)
         DriveAction = 48,  // Client→Host: действие Client-водителя в салоне (DriveActionBody) — гудок, дворники, свет, зажигание, коробка, способность; Host вызывает у себя
     };
 
@@ -86,7 +91,7 @@ namespace Coop
             return PrioCritical;
         case CarState: case HostPose: case PassengerPose: case DriveInput: case LeechState:
             return PrioRealtime;
-        case WeatherEvent: case RadioTrack: case ZoneCensus: case Mark:
+        case WeatherEvent: case RadioTrack: case ZoneCensus: case Mark: case ReconcileDigest:
             return PrioBackground;
         case ZoneSave: case PassengerSave:
             return PrioBulk;
@@ -274,6 +279,25 @@ namespace Coop
         int32_t X, Y, Z;
     };
     constexpr int32_t AnchorMatchCm = 300;
+
+    // Объект реестра зоны: индекс класса в таблице WorldSync + позиция при первом появлении, см (у Host и Client совпадает до 1 см,
+    // ARCH_PLAN В4) + состояние, смысл которого знает класс (генератор: 1 — сломан)
+    struct WorldStateBody
+    {
+        uint8_t Class;
+        int32_t X, Y, Z;
+        uint8_t State;
+    };
+    constexpr int32_t WorldMatchCm = 50;
+
+    // Сверка (WORLD_REGISTRY §3.9): мировая сетка 50 м по X/Y (у обоих одни номера клеток), клетки с центром в R от Host.
+    // Сумма клетки — FNV-1a по отсортированным (хеш имени класса, позиция при регистрации с округлением, состояние)
+    struct ReconcileCellSum
+    {
+        int16_t X, Y; // floor(позиция / ReconcileCellCm)
+        uint32_t Hash;
+    };
+    constexpr int32_t ReconcileCellCm = 5000, ReconcileRadiusCm = 25000, ReconcileRoundCm = 100;
 
     // Дверь гаража (BP_GarageDoor_C): имена актёров у Host и Client могут разниться, позиция — нет (дверь неподвижна), см
     struct GarageDoorBody

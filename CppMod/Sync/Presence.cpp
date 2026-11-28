@@ -7,6 +7,7 @@
 #include "Game/Items.h"
 #include "Game/UFunctionCall.h"
 #include "Networking/Net.h"
+#include "Sync/PassengerSync.h"
 
 #include <atomic>
 #include <chrono>
@@ -69,7 +70,15 @@ namespace Presence
         float g_speed = 0, g_play_rate = 1;
         Vec g_prev_pos{};
         bool g_seated = false; // наш персонаж посажен модом (игра об этом не знает: PercentInCar = 0)
-        bool g_hidden = false; // водитель в машине — манекен прячем (Этап 3 посадит пассажира на сиденье)
+        bool g_hidden = false; // в машине без позы для этого места (водитель; пака мода нет) — манекен прячем
+        // Пассажир сзади: поза из пака мода (PDCoop_P.pak). Крепление к TempSocket_Seat (точка водителя, оси машины);
+        // числа подобраны на манекене в игре 2026-11-28 (docs/recon/tests/2026-11.md «поза пассажира»), меш −92 по Z уже учтён
+        constexpr const char* PassengerAnimPath = "/Game/PDCoop/Anims/PD_Passenger_Sit.PD_Passenger_Sit";
+        constexpr Vec SeatRel{-57.5f, 0, -41.1f}; // левое место
+        constexpr Rot SeatRot{0, -90, -20};       // лицом вперёд, откинут на спинку
+        int g_seat_shown = -1;                    // на каком месте кукла сидит сейчас; -1 — ходит
+        bool g_mod_assets_scanned = false, g_sit_error_logged = false, g_no_passenger_anim = false; // промах позы — до смены карты
+        RC::Unreal::Cached::First g_car{STR("BP_PlayerCarNew_C")};
         // Предмет в руке: свой путь меша шлём при изменении (g_hand_sent — что ушло, "\x01" — ещё не слали), чужой показываем у куклы
         std::string g_hand_sent = "\x01", g_hand_wanted;
         bool g_hand_dirty = false, g_hand_hidden = false, g_hand_attached = false;
@@ -98,11 +107,7 @@ namespace Presence
         std::vector<UObject*> g_parts, g_part_comps;
         std::vector<FWeakObjectPtr> g_parts_weak;
 
-        uint64_t now_ms()
-        {
-            using namespace std::chrono;
-            return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        }
+        using RC::Unreal::Cached::now_ms;
 
         UObject* own_character() { return Cached::character(); }
 
@@ -641,11 +646,125 @@ namespace Presence
             fn.call();
         }
 
+        // Ассеты пака мода в реестре игры не числятся: без скана find_or_load их не видит (LoadAsset UE4SS — так же).
+        // ScanPathsSynchronous объявлена в интерфейсе AssetRegistry, у AssetRegistryImpl её в цепочке классов нет
+        void scan_mod_assets()
+        {
+            auto* registry = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, STR("/Script/AssetRegistry.Default__AssetRegistryImpl"));
+            auto* fn_obj = UObjectGlobals::StaticFindObject<UFunction*>(nullptr, nullptr, STR("/Script/AssetRegistry.AssetRegistry:ScanPathsSynchronous"));
+            UFunctionCall fn(registry, fn_obj);
+            struct RawString { TCHAR* Data; int32_t Num, Max; };
+            struct RawArray { RawString* Data; int32_t Num, Max; };
+            static TCHAR path[] = STR("/Game/PDCoop/");
+            static RawString entry{path, static_cast<int32_t>(std::size(path)), static_cast<int32_t>(std::size(path))};
+            auto* p_paths = fn ? fn.param<RawArray>(STR("InPaths")) : nullptr; // const TArray<FString>& — движок только читает
+            auto* p_force = fn ? fn.param<bool>(STR("bForceRescan")) : nullptr;
+            if (!p_paths || !p_force) return;
+            *p_paths = {&entry, 1, 1};
+            *p_force = true;
+            fn.call();
+        }
+
+        UObject* passenger_anim()
+        {
+            if (auto* anim = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, Items::wide(PassengerAnimPath))) return anim;
+            if (!g_mod_assets_scanned)
+            {
+                g_mod_assets_scanned = true;
+                scan_mod_assets();
+            }
+            return Items::find_or_load(PassengerAnimPath);
+        }
+
+        void set_post_process(bool disabled)
+        {
+            UFunctionCall fn(g_component, STR("SetDisablePostProcessBlueprint"));
+            if (auto* p = fn ? fn.param<bool>(STR("bInDisablePostProcess")) : nullptr)
+            {
+                *p = disabled;
+                fn.call();
+            }
+        }
+
+        // Посадить куклу на заднее место seat (0 — левое, 1 — правое). false — нет машины/точки/позы (пак мода не установлен)
+        bool sit_marionette(int seat)
+        {
+            if (g_seat_shown == seat) return true;
+            if (g_no_passenger_anim) return false; // пака нет — не искать каждый кадр
+            UObject* car = g_car.get();
+            auto** socket = car ? property<UObject*>(car, STR("TempSocket_Seat")) : nullptr;
+            UObject* anim = socket && *socket ? passenger_anim() : nullptr;
+            if (!anim)
+            {
+                if (!g_sit_error_logged)
+                    Output::send<LogLevel::Warning>(STR("[Presence] посадить куклу нельзя: {} — прячем\n"), !car ? STR("нет машины") : !socket || !*socket ? STR("нет TempSocket_Seat") : STR("нет позы PD_Passenger_Sit (PDCoop_P.pak)"));
+                g_sit_error_logged = true;
+                g_no_passenger_anim = car && socket && *socket;
+                return false;
+            }
+            // ALS IK_AnimBP тянет стопы к ik_foot_* — у наших анимаций они не движутся, колени выворачивает (тест 2026-11-28).
+            // Отключение пересоздаёт аниматор — анимацию включаем после
+            set_post_process(true);
+            UFunctionCall play_fn(g_component, STR("PlayAnimation"));
+            auto* p_anim = play_fn ? play_fn.param<UObject*>(STR("NewAnimToPlay")) : nullptr;
+            auto* p_loop = play_fn ? play_fn.param<bool>(STR("bLooping")) : nullptr;
+            UFunctionCall attach(g_marionette, STR("K2_AttachToComponent"));
+            auto* p_parent = attach ? attach.param<UObject*>(STR("Parent")) : nullptr;
+            auto* p_loc_rule = attach ? attach.param<uint8_t>(STR("LocationRule")) : nullptr;
+            auto* p_rot_rule = attach ? attach.param<uint8_t>(STR("RotationRule")) : nullptr;
+            auto* p_scale_rule = attach ? attach.param<uint8_t>(STR("ScaleRule")) : nullptr;
+            UFunctionCall rel(g_marionette, STR("K2_SetActorRelativeTransform"));
+            auto* p_tf = rel ? rel.param<Transform>(STR("NewRelativeTransform")) : nullptr;
+            auto* p_tp = rel ? rel.param<bool>(STR("bTeleport")) : nullptr;
+            if (!p_anim || !p_loop || !p_parent || !p_loc_rule || !p_rot_rule || !p_scale_rule || !p_tf || !p_tp) return false;
+            *p_anim = anim;
+            *p_loop = true;
+            play_fn.call();
+            *p_parent = *socket;
+            *p_loc_rule = *p_rot_rule = 2; // SnapToTarget
+            *p_scale_rule = 1;             // KeepWorld
+            attach.call();
+            // Правое место — зеркально через ось машины: точка водителя слева (y<0 в осях Chassis), как в PassengerSync::sit.
+            // shortcut: правое не проверено на глаз; если сядет криво — своё смещение, как seat_right_* в coop.ini
+            float y = SeatRel.Y;
+            if (seat == 1)
+                if (auto* srel = property<Vec>(*socket, STR("RelativeLocation"))) y = -2 * srel->Y;
+            // FRotator::Quaternion() UE4 при Pitch = 0 (половинные углы)
+            static_assert(SeatRot.Pitch == 0);
+            constexpr float H = 3.14159265f / 360.f;
+            float cy = std::cos(SeatRot.Yaw * H), sy = std::sin(SeatRot.Yaw * H), cr = std::cos(SeatRot.Roll * H), sr = std::sin(SeatRot.Roll * H);
+            *p_tf = {{-sr * cy, -sr * sy, cr * sy, cr * cy}, {SeatRel.X, y, SeatRel.Z, 0}, {1, 1, 1, 0}};
+            *p_tp = true;
+            rel.call();
+            g_seat_shown = seat;
+            Output::send<LogLevel::Verbose>(STR("[Presence] кукла села: {} место\n"), seat == 0 ? STR("заднее левое") : STR("заднее правое"));
+            return true;
+        }
+
+        void stand_marionette()
+        {
+            if (g_seat_shown < 0) return;
+            UFunctionCall detach(g_marionette, STR("K2_DetachFromActor"));
+            auto* p_loc = detach ? detach.param<uint8_t>(STR("LocationRule")) : nullptr;
+            auto* p_rot = detach ? detach.param<uint8_t>(STR("RotationRule")) : nullptr;
+            auto* p_scale = detach ? detach.param<uint8_t>(STR("ScaleRule")) : nullptr;
+            if (p_loc && p_rot && p_scale)
+            {
+                *p_loc = *p_rot = *p_scale = 1; // KeepWorld: дальше куклу ведёт move_marionette
+                detach.call();
+            }
+            set_post_process(false);
+            g_anim_state = -1; // update_animation заново включит стойку/ходьбу
+            g_seat_shown = -1;
+            Output::send<LogLevel::Verbose>(STR("[Presence] кукла встала\n"));
+        }
+
         void destroy_marionette()
         {
             UFunctionCall fn(g_marionette, STR("K2_DestroyActor"));
             if (fn) fn.call();
             g_marionette = g_component = nullptr;
+            g_seat_shown = -1;
             destroy_hand();
             g_hand_dirty = true; // новая кукла — предмет создадим заново
         }
@@ -684,11 +803,13 @@ namespace Presence
     bool seated() { return g_seated; }
     const Coop::PoseBody* mate() { return g_have_target && Net::connected() && now_ms() - g_target_ms <= StaleMs ? &g_target : nullptr; }
 
-    void tick(float delta_seconds, bool hand_fx, float hand_scale)
+    void tick(float delta_seconds, bool hand_fx, float hand_scale, bool is_host)
     {
         if (g_map_loaded.exchange(false))
         {
             g_marionette = g_component = g_hand = g_own_item = g_own_base = nullptr; // акторы уничтожены вместе со старым миром
+            g_seat_shown = -1;
+            g_no_passenger_anim = g_sit_error_logged = false;
             g_parts.clear();
             g_parts_weak.clear();
             g_part_comps.clear();
@@ -783,25 +904,35 @@ namespace Presence
             g_pos = g_prev_pos = target;
             g_yaw = g_target.Yaw;
             g_hidden = false;
+            g_seat_shown = -1;
         }
-        set_hidden((g_target.Flags & Coop::PoseInCar) != 0);
+        // Место собеседника в машине: Host сам сажал пассажира (PassengerSync), у Client собеседник — водитель (позы водителя пока нет)
+        bool in_car = (g_target.Flags & Coop::PoseInCar) != 0;
+        int seat = !in_car ? -1 : is_host ? PassengerSync::host_passenger_seat() : Coop::SeatDriver;
+        bool sitting = (seat == 0 || seat == 1) && sit_marionette(seat);
+        if (!sitting) stand_marionette();
+        set_hidden(in_car && !sitting);
 
-        // Интерполяция к последней позе (спека 3.2.1: клиент сглаживает, Host прав)
-        float dx = target.X - g_pos.X, dy = target.Y - g_pos.Y, dz = target.Z - g_pos.Z;
-        if (std::sqrt(dx * dx + dy * dy + dz * dz) > SnapDistance)
-        {
-            g_pos = g_prev_pos = target;
-            g_yaw = g_target.Yaw;
-        }
+        if (sitting) g_pos = g_prev_pos = target; // кукла прикреплена к машине; после выхода догонять отсюда
         else
         {
-            float a = 1 - std::exp(-delta_seconds * SmoothRate);
-            g_pos = {g_pos.X + dx * a, g_pos.Y + dy * a, g_pos.Z + dz * a};
-            float dyaw = std::fmod(g_target.Yaw - g_yaw + 540.0f, 360.0f) - 180.0f; // кратчайший поворот
-            g_yaw += dyaw * a;
+            // Интерполяция к последней позе (спека 3.2.1: клиент сглаживает, Host прав)
+            float dx = target.X - g_pos.X, dy = target.Y - g_pos.Y, dz = target.Z - g_pos.Z;
+            if (std::sqrt(dx * dx + dy * dy + dz * dz) > SnapDistance)
+            {
+                g_pos = g_prev_pos = target;
+                g_yaw = g_target.Yaw;
+            }
+            else
+            {
+                float a = 1 - std::exp(-delta_seconds * SmoothRate);
+                g_pos = {g_pos.X + dx * a, g_pos.Y + dy * a, g_pos.Z + dz * a};
+                float dyaw = std::fmod(g_target.Yaw - g_yaw + 540.0f, 360.0f) - 180.0f; // кратчайший поворот
+                g_yaw += dyaw * a;
+            }
+            move_marionette(g_pos, g_yaw);
+            update_animation(delta_seconds);
         }
-        move_marionette(g_pos, g_yaw);
-        update_animation(delta_seconds);
 
         if (g_hand_dirty)
         {

@@ -24,7 +24,7 @@ namespace WeatherSync
     {
         constexpr uint64_t PollMs = 1000, SettleMs = 5000, ResendMs = 10'000, RetryMs = 5000;
 
-        uint64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+        using RC::Unreal::Cached::now_ms;
 
         uint64_t g_loaded_ms = 0, g_last_poll_ms = 0, g_sent_ms = 0, g_last_try_ms = 0;
         std::string g_sent = "\x01"; // Host: что уже отправлено (заведомо не путь — первая отправка обязательна)

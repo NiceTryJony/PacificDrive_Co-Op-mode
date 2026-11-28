@@ -31,11 +31,7 @@ namespace DoorSync
         uint64_t g_grace_until_ms[Coop::DoorCount]{}; // 0 — окна нет
         uint8_t g_pending_mask = 0, g_pending_changed = 0; // Client: получено от Host, машины ещё нет (загрузка зоны)
 
-        uint64_t now_ms()
-        {
-            using namespace std::chrono;
-            return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        }
+        using RC::Unreal::Cached::now_ms;
 
         UObject* car_manager() { static Cached::First f{STR("BP_CarManager_C")}; return f.get(); } // опрос 10 Гц — без обхода всех объектов
 

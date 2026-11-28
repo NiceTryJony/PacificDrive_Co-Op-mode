@@ -64,11 +64,7 @@ namespace LootSync
             int32_t Max;
         };
 
-        uint64_t now_ms()
-        {
-            using namespace std::chrono;
-            return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        }
+        using RC::Unreal::Cached::now_ms;
 
         uint32_t fnv1a(const StringType& s)
         {
@@ -227,30 +223,15 @@ namespace LootSync
             Cached::find_settled(STR("BP_Spawn_ResourceBase_C"), actors, is_host);
             for (UObject* actor : actors)
                 if (!g_seen.contains(actor)) resources += consider_resource(actor);
-            // 3. Содержимое ящиков/шкафчиков/рюкзаков: экземпляры в слотах InventoryContainer, якорь — сам ящик
-            actors.clear();
-            Cached::find_settled(STR("BP_Lootable_Base_C"), actors, is_host);
-            for (UObject* crate : actors)
+            // 3. Ящики/шкафчики: содержимое (взял и положил) ведёт TrunkSync — места «@Z…» (2026-11-22; здесь же было бы снято дважды).
+            //    Флаг «предметы при открытии уже разыграны» сейв не сохраняет (тест 2026-10-27): у Client ставим сами,
+            //    иначе при открытии он доразыграет своё; разыгранное у Host придёт от TrunkSync
+            if (!is_host)
             {
-                // Флаг «предметы при открытии уже разыграны» сейв не сохраняет (тест 2026-10-27): у Client ставим сами,
-                // иначе при открытии он доразыграет своё. Содержимое, разыгранное Host заранее, уже пришло в сейве
-                if (!is_host)
+                actors.clear();
+                Cached::find_settled(STR("BP_Lootable_Base_C"), actors, is_host);
+                for (UObject* crate : actors)
                     if (auto* rolled = property<bool>(crate, STR("RolledOnOpenItems"))) *rolled = true;
-                auto** container = property<UObject*>(crate, STR("InventoryContainer"));
-                auto* slots = container && *container ? property<RawArray>(*container, STR("Slots")) : nullptr;
-                if (!slots || !slots->Data) continue;
-                Vec anchor{};
-                bool anchored = false;
-                for (int32_t s = 0; s < slots->Num; ++s)
-                {
-                    auto* items = slots->Data[s] ? property<RawArray>(slots->Data[s], STR("Items")) : nullptr;
-                    for (int32_t i = 0; items && items->Data && i < items->Num; ++i)
-                    {
-                        if (!items->Data[i] || g_seen.contains(items->Data[i])) continue;
-                        if (!anchored) anchor = actor_location(crate), anchored = true;
-                        in_crates += consider(items->Data[i], anchor);
-                    }
-                }
             }
             // 4. Содержимое багажников машин-доноров: ItemContainer с Outer = ItemInstance актёра BP_TemplatePart_TrunkContents_C
             //    (RECON.md 6.27; тест 2026-11-06: Client взял 5 и 8 предметов, у Host не убавилось). Якорь — сам багажник.
@@ -346,9 +327,14 @@ namespace LootSync
                 Output::send<LogLevel::Verbose>(STR("[Loot] пассажир взял то, что уже у меня — отказ\n"));
                 return;
             }
+            UObject* instance = item && item->HasInstance ? item->Instance.Get() : nullptr;
+            UObject* slot = instance ? outer_slot(instance).value_or(nullptr) : nullptr; // до Remove: в ящике ли он был
             if (item) remove_tracked(*item);
             else g_removed_by_peer.push_back(loot);
-            Output::send<LogLevel::Verbose>(STR("[Loot] пассажир забрал предмет у ({:.0f}, {:.0f}, {:.0f}) — убран у меня\n"), loot.X, loot.Y, loot.Z);
+            Output::send<LogLevel::Verbose>(STR("[Loot] пассажир забрал предмет у ({:.0f}, {:.0f}, {:.0f}) — {}\n"), loot.X, loot.Y, loot.Z,
+                                            !item ? STR("нет в учёте, сниму при появлении")
+                                            : !instance ? STR("убран у меня (актёр)")
+                                            : slot ? STR("убран у меня (из слота)") : STR("убран у меня (из мира)"));
             return;
         }
         if (!is_host && id == Coop::LootPicked) remove_here(loot, L"забрал Host");

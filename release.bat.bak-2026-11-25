@@ -1,0 +1,28 @@
+@echo off
+rem One command: build the mod -> build the launcher -> dist\PacificDriveCoop-Launcher-<version>.exe
+rem Run it from a normal cmd window with the game CLOSED (the mod DLL is copied into the game folder).
+rem The Host's launcher serves files from the game folder, so after a mod-only rebuild the Client updates by itself;
+rem the exe in dist\ only has to be handed over again for a new player or when the launcher itself changed.
+setlocal
+cd /d "%~dp0"
+tasklist /fi "imagename eq PenDriverPro-Win64-Shipping.exe" 2>nul | find /i "PenDriverPro" >nul && (echo Close the game first. & exit /b 1)
+
+echo [1/3] building the mod (build\build.log)...
+cmake --build build --config Game__Shipping__Win64 --target PacificDriveCoop -- /m /v:minimal > build\build.log 2>&1
+if errorlevel 1 (echo MOD BUILD FAILED - see build\build.log, look for "error C" & exit /b 1)
+
+echo [2/3] building the launcher...
+call tools\CoopLauncher\build.bat nodist > build\launcher_build.log 2>&1
+if errorlevel 1 (echo LAUNCHER BUILD FAILED - see build\launcher_build.log & exit /b 1)
+
+echo [3/3] checking and copying...
+rem the exe is a windowed app: "start /wait" is needed or cmd would not wait for it
+start /wait "" build\ConsoleCheck\PacificDriveCoop.exe --selftest
+if errorlevel 1 (echo SELFTEST FAILED & exit /b 1)
+for /f "tokens=3" %%v in (build\launcher\version.h) do set VER=%%v
+set VER=%VER:L"=%
+set VER=%VER:"=%
+if not exist dist mkdir dist
+copy /y build\ConsoleCheck\PacificDriveCoop.exe "dist\PacificDriveCoop-Launcher-%VER%.exe" >nul
+echo.
+echo Done: dist\PacificDriveCoop-Launcher-%VER%.exe

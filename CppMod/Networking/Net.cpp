@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <deque>
 #include <format>
 #include <map>
@@ -93,6 +94,87 @@ namespace Net
 
         void log_async(std::wstring text) { push_in({InKind::Log, {}, std::move(text)}); }
 
+        // ---- запись и воспроизведение (игровой поток), docs/design/ARCH_PLAN.md А1/А3 ----
+        // Запись: [u32 мс от начала][u8 вид: 0 пакет, 1 подключились, 2 разрыв][u32 размер][байты]. Пишется то, что дошло до модулей
+        // (после отброса устаревших состояний в tick), поэтому воспроизведение повторяет ровно их вход
+        FILE* g_rec = nullptr;
+        uint64_t g_rec_start = 0;
+        struct ReplayItem
+        {
+            uint32_t ms;
+            InKind kind;
+            std::vector<uint8_t> data;
+        };
+        std::deque<ReplayItem> g_replay;
+        bool g_replaying = false;
+        uint64_t g_replay_start = 0;
+        size_t g_replay_total = 0;
+
+        void record(InKind kind, const std::vector<uint8_t>& data)
+        {
+            if (!g_rec) return;
+            uint32_t ms = static_cast<uint32_t>(now_ms() - g_rec_start), size = static_cast<uint32_t>(data.size());
+            uint8_t k = kind == InKind::Packet ? 0 : kind == InKind::Connected ? 1 : 2;
+            std::fwrite(&ms, 4, 1, g_rec), std::fwrite(&k, 1, 1, g_rec), std::fwrite(&size, 4, 1, g_rec);
+            if (size) std::fwrite(data.data(), 1, size, g_rec);
+        }
+
+        void start_record(const Events& events)
+        {
+            std::error_code ec;
+            std::filesystem::create_directories(g_config.rec_dir, ec);
+            std::time_t t = std::time(nullptr);
+            std::tm tm{};
+            localtime_s(&tm, &t);
+            char name[64];
+            std::strftime(name, sizeof(name), "%Y-%m-%d_%H-%M-%S.bin", &tm);
+            auto path = g_config.rec_dir / ((g_config.role == Role::Host ? "host_" : "client_") + std::string(name));
+            g_rec = _wfopen(path.c_str(), L"wb");
+            g_rec_start = now_ms();
+            events.log(g_rec ? std::format(L"[Net] запись принятых пакетов: {}", path.wstring()) : std::format(L"[Net] запись: не открыть {}", path.wstring()));
+        }
+
+        // Файл записи читается целиком; битый хвост (игра упала во время записи) отбрасывается
+        bool load_replay(const std::filesystem::path& path, const Events& events)
+        {
+            FILE* f = _wfopen(path.c_str(), L"rb");
+            if (!f)
+            {
+                events.log(std::format(L"[Net] воспроизведение: нет файла {}", path.wstring()));
+                return false;
+            }
+            for (;;)
+            {
+                uint32_t ms = 0, size = 0;
+                uint8_t k = 0;
+                if (std::fread(&ms, 4, 1, f) != 1 || std::fread(&k, 1, 1, f) != 1 || std::fread(&size, 4, 1, f) != 1) break;
+                if (k > 2 || size > MaxFileBytes) break;
+                ReplayItem item{ms, k == 0 ? InKind::Packet : k == 1 ? InKind::Connected : InKind::Disconnected, std::vector<uint8_t>(size)};
+                if (size && std::fread(item.data.data(), 1, size, f) != size) break;
+                g_replay.push_back(std::move(item));
+            }
+            std::fclose(f);
+            g_replay_total = g_replay.size();
+            events.log(std::format(L"[Net] воспроизведение {}: записей {}, длина {} с", path.wstring(), g_replay_total, g_replay.empty() ? 0 : g_replay.back().ms / 1000));
+            return true;
+        }
+
+        // Наступившие записи — в очередь принятого, как будто их отдал сетевой поток
+        void feed_replay(const Events& events)
+        {
+            uint64_t elapsed = now_ms() - g_replay_start;
+            while (!g_replay.empty() && g_replay.front().ms <= elapsed)
+            {
+                auto& item = g_replay.front();
+                if (item.kind == InKind::Connected) g_connected = true;
+                if (item.kind == InKind::Disconnected) g_connected = false;
+                std::wstring text = item.kind == InKind::Packet ? L"" : item.kind == InKind::Connected ? L"[Net] воспроизведение: соединение" : L"[Net] воспроизведение: разрыв";
+                push_in({item.kind, std::move(item.data), std::move(text)});
+                g_replay.pop_front();
+                if (g_replay.empty()) events.log(std::format(L"[Net] воспроизведение закончено: {} записей", g_replay_total));
+            }
+        }
+
         uint64_t hash_tag(const std::string& s)
         {
             uint64_t h = 1469598103934665603ull;
@@ -125,7 +207,7 @@ namespace Net
         {
             if (!key) key = default_key(id);
             if (g_config.role == Role::Host && replayable(id)) g_state[{id, key}] = data; // и пока собеседника нет: он получит при подключении
-            if (!g_connected) return;
+            if (!g_connected || g_replaying) return; // при воспроизведении отправлять некуда, очередь росла бы без конца
             auto cls = Coop::priority_of(id);
             std::lock_guard lock(g_out_mutex);
             auto& queue = g_out[cls];
@@ -521,13 +603,17 @@ namespace Net
             else if (key == "client_parts") config.client_parts = value != "0";
             else if (key == "heap_test") config.heap_test = value != "0";
             else if (key == "client_drive") config.client_drive = value != "0";
+            else if (key == "world_sync") config.world_sync = value != "0";
             else if (key == "hand_fx") config.hand_fx = value != "0";
             else if (key == "hand_scale") config.hand_scale = std::clamp(static_cast<float>(std::atof(value.c_str())), 0.1f, 2.0f);
             else if (key == "drive_probe_throttle") config.drive_probe_throttle = static_cast<float>(std::atof(value.c_str()));
             else if (key == "drive_probe_steer") config.drive_probe_steer = static_cast<float>(std::atof(value.c_str()));
             else if (key == "sim_loss") config.sim_loss_percent = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "net_record") config.net_record = value != "0";
+            else if (key == "net_replay") config.net_replay = value;
         }
         fclose(f);
+        config.rec_dir = path.parent_path() / "coop" / "rec";
         // Мусор в coop.ini (nan, значение вне разумного диапазона, порт 0) не должен ломать игру: берём значение по умолчанию.
         // Файл правят руками и лаунчер, а читается он и при живой перезагрузке настроек
         const Config def;
@@ -548,6 +634,15 @@ namespace Net
     {
         g_config = config;
         if (config.role == Role::Off) return false;
+        if (!config.net_replay.empty())
+        {
+            // Без ENet: принятое берётся из записи (её роль должна совпадать с role в coop.ini — Client-запись проигрывается у Client)
+            if (!load_replay(config.rec_dir / config.net_replay, events)) return false;
+            g_replaying = g_running = true;
+            g_replay_start = now_ms();
+            return true;
+        }
+        if (config.net_record) start_record(events);
         if (enet_initialize() != 0)
         {
             events.log(L"[Net] enet_initialize: ОШИБКА");
@@ -580,7 +675,11 @@ namespace Net
         if (g_thread.joinable()) g_thread.join();
         if (g_peer && g_connected) enet_peer_disconnect_now(g_peer, 0);
         if (g_host) enet_host_destroy(g_host);
-        if (g_config.role != Role::Off) enet_deinitialize();
+        if (g_config.role != Role::Off && !g_replaying) enet_deinitialize();
+        if (g_rec) std::fclose(g_rec);
+        g_rec = nullptr;
+        g_replaying = false;
+        g_replay.clear();
         g_host = nullptr;
         g_peer = nullptr;
         g_connected = false;
@@ -590,6 +689,7 @@ namespace Net
     void tick(const Events& events)
     {
         if (!g_running) return;
+        if (g_replaying) feed_replay(events);
         std::vector<In> batch;
         {
             std::lock_guard lock(g_in_mutex);
@@ -611,18 +711,22 @@ namespace Net
             {
             case InKind::Packet:
                 if (in.data.empty()) break; // вытеснен более новым состоянием
+                record(in.kind, in.data);
                 on_receive(in.data.data(), in.data.size(), events);
                 break;
             case InKind::Connected:
+                record(in.kind, {});
                 events.log(in.text);
                 events.on_connected();
                 // Модули в on_connected досылают своё; общее хранилище страхует тех, у кого этого нет. Одинаковый ключ — в очереди склеится
                 for (auto& [k, packet] : g_state) enqueue(static_cast<Coop::PacketId>(k.first), std::vector<uint8_t>(packet), k.second);
                 break;
             default:
+                if (in.kind == InKind::Disconnected) record(in.kind, {});
                 events.log(in.text);
             }
         }
+        if (g_rec) std::fflush(g_rec); // вылет игры не должен съесть хвост записи
     }
 
     void on(Coop::PacketId id, Handler handler) { g_handlers[id] = std::move(handler); }

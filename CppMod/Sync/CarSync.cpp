@@ -130,11 +130,7 @@ namespace CarSync
             }
         }
 
-        uint64_t now_ms()
-        {
-            using namespace std::chrono;
-            return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        }
+        using RC::Unreal::Cached::now_ms;
 
         UObject* find_car() { return Cached::car(); } // BP_PlayerCarNew_C : ANewVehiclePawn
 

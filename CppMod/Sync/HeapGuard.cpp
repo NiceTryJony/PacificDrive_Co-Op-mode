@@ -36,7 +36,7 @@ namespace HeapGuard
         uint64_t g_poll_ms = 0, g_deny_ms = 0;
         bool g_hooked[2]{}, g_client = false; // g_client: хук знает роль без Net::is_host
 
-        uint64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+        using RC::Unreal::Cached::now_ms;
 
         void deny()
         {

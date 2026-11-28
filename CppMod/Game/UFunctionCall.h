@@ -27,11 +27,23 @@ namespace RC::Unreal
             {
                 entry.Fn = object->GetFunctionByNameInChain(name);
                 if (!entry.Fn) return; // не кэшируем промах: функция может появиться (подгрузка класса)
+                // Только параметры: у функций блюпринта в том же списке локальные (у «Set Door from State» три FHitResult — больше буфера,
+                // вызов молча не шёл, 2026-11-21); кадр под локальные ProcessEvent выделяет сам, из буфера копирует ParmsSize
                 for (FProperty* p : TFieldRange<FProperty>(entry.Fn, EFieldIterationFlags::IncludeDeprecated))
-                    entry.Size = (std::max)(entry.Size, p->GetOffset_ForInternal() + p->GetSize());
+                    if (p->HasAnyPropertyFlags(CPF_Parm)) entry.Size = (std::max)(entry.Size, p->GetOffset_ForInternal() + p->GetSize());
             }
             m_fn = entry.Fn;
             m_ok = entry.Size <= static_cast<int32_t>(m_params.size());
+        }
+
+        // Функция, которой нет в цепочке классов объекта: объявлена в интерфейсе (напр. AssetRegistry:ScanPathsSynchronous у AssetRegistryImpl)
+        UFunctionCall(UObject* object, UFunction* fn) : m_object(object), m_fn(object ? fn : nullptr)
+        {
+            if (!m_fn) return;
+            int32_t size = 0;
+            for (FProperty* p : TFieldRange<FProperty>(m_fn, EFieldIterationFlags::IncludeDeprecated))
+                if (p->HasAnyPropertyFlags(CPF_Parm)) size = (std::max)(size, p->GetOffset_ForInternal() + p->GetSize());
+            m_ok = size <= static_cast<int32_t>(m_params.size());
         }
 
         // Кэш держит указатели на UFunction и FProperty: сбрасывать при смене карты (классы могут выгрузиться)

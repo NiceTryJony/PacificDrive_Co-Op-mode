@@ -41,6 +41,9 @@
 #include "Sync/LootSync.h"
 #include "Sync/PassengerSync.h"
 #include "Sync/Presence.h"
+#include "Sync/GarageUpgradeSync.h"
+#include "Sync/UpgradeSync.h"
+#include "Sync/WorldSync.h"
 #include "ModGlobals.h"
 #include "ModOverlay.h"
 #include "ZoneSaves.h"
@@ -71,7 +74,7 @@ public:
     PacificDriveCoop() : CppUserModBase()
     {
         ModName = STR("PacificDriveCoop");
-        ModVersion = STR("0.18.1");
+        ModVersion = STR("0.19.1");
         for (auto c : ModVersion) g_version += static_cast<char>(c); // версия — ASCII
         ModDescription = STR("2-player LAN coop: driver + passenger");
         ModAuthors = STR("sanokoo");
@@ -97,6 +100,7 @@ public:
         if (m_load_map_id) Hook::UnregisterCallback(m_load_map_id);
         if (m_load_map_pre_id) Hook::UnregisterCallback(m_load_map_pre_id);
         ZoneTrace::uninstall();
+        WorldSync::uninstall();
         Net::stop();
         StatusOverlay::stop();
     }
@@ -174,6 +178,9 @@ public:
         PassengerSync::set_camera_follow(g_net_config.camera_follow);
         PassengerSync::set_exit_side_cm(g_net_config.exit_side_cm);
         PartsSync::set_client_parts(g_net_config.client_parts);
+        WorldSync::install(g_net_config.world_sync);
+        UpgradeSync::install();
+        GarageUpgradeSync::install();
         if (g_net_config.role == Net::Role::Off)
             Output::send<LogLevel::Verbose>(STR("[Net] выключено (нет role=host|client в Mods\\PacificDriveCoop\\coop.ini)\n"));
         else
@@ -194,7 +201,7 @@ public:
                         else run();
                     };
                     step(0, L"Net", [&] { Net::tick(g_net_events); });
-                    step(1, L"Presence", [&] { Presence::tick(delta_seconds, g_net_config.hand_fx, g_net_config.hand_scale); });
+                    step(1, L"Presence", [&] { Presence::tick(delta_seconds, g_net_config.hand_fx, g_net_config.hand_scale, g_net_config.role == Net::Role::Host); });
                     step(2, L"CarSync", [&] { CarSync::tick(delta_seconds, host); });
                     step(3, L"PassengerSync", [&] { PassengerSync::tick(host); });
                     step(4, L"LootSync", [&] { LootSync::tick(host); });
@@ -211,7 +218,7 @@ public:
                     step(15, L"ZoneTrace", [&] { ZoneTrace::tick(); });
                     step(31, L"LiveConfig", [&] { LiveConfig::tick(); });
                     step(16, L"HudFeed", [&] { HudFeed::tick(ZoneSave::CoopDir / "hud.txt", host); }); // id < PerfCount — в замере [Perf]
-                    step(17, L"RadioSync", [&] { RadioSync::tick(host); });
+                    step(33, L"RadioSync", [&] { RadioSync::tick(host); });
                     step(18, L"WeatherSync", [&] { WeatherSync::tick(host); });
                     step(19, L"GateSync", [&] { GateSync::tick(host); });
                     step(20, L"HeapGuard", [&] { HeapGuard::tick(host, g_net_config.heap_test); });
@@ -219,6 +226,7 @@ public:
                     step(22, L"DriveProbeClient", [&] { DriveProbe::client_tick(!host && g_net_config.client_drive && PassengerSync::driving() && Net::connected()); });
                     step(23, L"WorldItemSync", [&] { WorldItemSync::tick(host); });
                     step(32, L"LeechSync", [&] { LeechSync::tick(host); });
+                    step(17, L"WorldSync", [&] { WorldSync::tick(host); }); // id < PerfCount — в замере [Perf] (Р1а)
                     step(24, L"Notify", [&] { Notify::tick(Net::connected(), host, DoorSync::known_mask()); });
                     step(25, L"PerfReport", [&] { Diag::perf_report(); });
                     step(26, L"Dumps", [&] {
@@ -231,6 +239,8 @@ public:
                     step(28, L"AutoSave", [&] { AutoSave::tick(); });
                     step(29, L"ZoneSave", [&] { ZoneSave::tick(); });
                     step(30, L"ZoneLoad", [&] { ZoneLoad::tick(); });
+                    step(31, L"UpgradeSync", [&] { UpgradeSync::tick(host); });
+                    step(32, L"GarageUpgradeSync", [&] { GarageUpgradeSync::tick(host); });
                 },
                 {false, false, STR("PacificDriveCoop"), STR("ZoneSave")});
         m_load_map_pre_id = Hook::RegisterLoadMapPreCallback(
@@ -238,6 +248,7 @@ public:
                     UFunctionCall::clear_cache(); // старый мир выгружается: классы уйдут, их адреса займут новые (повтор — в LoadMapPost)
                     AnchorSync::on_map_loading();
                     LeechSync::on_map_loading();
+                    WorldSync::on_map_loading();
                 },
                 {false, true, STR("PacificDriveCoop"), STR("MapLoading")});
         m_load_map_id = Hook::RegisterLoadMapPostCallback(
@@ -263,6 +274,9 @@ public:
                     GateSync::on_map_loaded();
                     WorldItemSync::on_map_loaded();
                     LeechSync::on_map_loaded();
+                    WorldSync::on_map_loaded();
+                    UpgradeSync::on_map_loaded();
+                    GarageUpgradeSync::on_map_loaded();
                 },
                 {false, true, STR("PacificDriveCoop"), STR("AutoSave")});
         ZoneTrace::install(g_net_config.role == Net::Role::Host);

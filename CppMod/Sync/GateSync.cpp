@@ -24,13 +24,14 @@ namespace GateSync
         constexpr uint64_t PollMs = 500, SettleMs = 3000, ResendMs = 10'000;
         constexpr int Explicit = 2; // ELegRevealState: NotRevealed 0, Implicit 1, Explicit 2 (PenDriverPro_enums.hpp:274)
 
-        uint64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+        using RC::Unreal::Cached::now_ms;
 
         uint64_t g_loaded_ms = 0, g_last_poll_ms = 0, g_sent_ms = 0;
         std::string g_sent;              // что отправлено последним (Host — всё раскрытое, Client — раскрытое выше, чем у Host)
         std::map<int, int> g_wanted;     // индекс RouteShapeLeg → статус у напарника, ещё не применённый
         std::map<int, int> g_host;       // Client: последнее полное состояние от Host
         bool g_host_seen = false;        // Client: Host уже прислал состояние после загрузки
+        bool g_wait_map = false;         // Client: Host сменил карту раньше нас — молчим до своей загрузки карты
         bool g_is_host = true;           // роль из tick (вызывается каждый кадр, раньше любых пакетов)
         bool g_warned = false;
 
@@ -116,6 +117,7 @@ namespace GateSync
         g_wanted.clear(); // отрезки пересоздаются при загрузке — Host пришлёт заново
         g_host.clear();
         g_host_seen = false;
+        g_wait_map = false;
     }
 
     void on_gate(const std::string& tag, const std::string& value)
@@ -141,6 +143,13 @@ namespace GateSync
         if (wanted != g_wanted) Output::send<LogLevel::Verbose>(STR("[Gate] получено от напарника: отрезков {} ({})\n"), wanted.size(), std::wstring(value.begin(), value.end())); // ASCII
         if (!g_is_host)
         {
+            // Игра статус отрезка не снижает: если у Host раскрытое пропало, он уже в новой карте (вернулся в гараж, маршрут сброшен),
+            // а Client ещё в старой — его раскрытое Host принял бы за выбор места и открыл ворота гаража (лог 2026-11-22 20:24:19–22)
+            for (auto [index, state] : g_host)
+            {
+                auto it = wanted.find(index);
+                if (it == wanted.end() || it->second < state) g_wait_map = true;
+            }
             g_host = wanted; // у Client пакет — полное состояние Host
             g_host_seen = true;
         }
@@ -152,6 +161,7 @@ namespace GateSync
         g_is_host = is_host;
         uint64_t now = now_ms();
         if (!Net::connected() || now - g_last_poll_ms < PollMs || now - g_loaded_ms < SettleMs) return;
+        if (!is_host && g_wait_map) return; // отрезки старой карты Host не нужны и слать их нельзя
         g_last_poll_ms = now;
         UObject* route = world_state();
         if (!route) return; // меню или загрузка

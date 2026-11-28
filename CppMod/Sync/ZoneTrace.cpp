@@ -10,6 +10,7 @@
 #include "Game/UFunctionCall.h"
 #include "Networking/Net.h"
 #include "Sync/Notify.h"
+#include "Sync/Presence.h"
 
 #include <Unreal/UObjectGlobals.hpp>
 
@@ -43,7 +44,7 @@ namespace ZoneTrace
         bool g_census_due = false;
         std::wstring g_census_line;
 
-        uint64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+        using RC::Unreal::Cached::now_ms;
 
         struct Vec // FVector в UE 4.27 — float (double давал мусор в координатах, тест 2026-11-06)
         {
@@ -60,6 +61,31 @@ namespace ZoneTrace
                 if (cls.find(part) != StringType::npos) return true;
             // растительность (BP_IF_Shrub/Oak/Pine…) подгружается по мере езды тысячами — одинаково у обоих
             return cls.starts_with(STR("BP_IF_"));
+        }
+
+        bool g_is_host = false;
+
+        Vec location(UObject* actor)
+        {
+            Vec at{NAN, NAN, NAN};
+            UFunctionCall fn(actor, STR("K2_GetActorLocation"));
+            if (auto* ret = fn ? fn.param<Vec>(STR("ReturnValue")) : nullptr) fn.call(), at = *ret;
+            return at;
+        }
+
+        // Расстояние от Host, м (разведка «шара», ZONE_RECON_PLAN §12, ARCH_PLAN В1): Host — до своего персонажа, Client — до позы Host
+        // из сети. NAN — Host неизвестен (нет персонажа или связи)
+        double host_distance_m(const Vec& at)
+        {
+            Vec host{NAN, NAN, NAN};
+            if (g_is_host)
+            {
+                if (UObject* me = Cached::character()) host = location(me);
+            }
+            else if (const Coop::PoseBody* pose = Presence::mate())
+                host = {pose->X, pose->Y, pose->Z};
+            double dx = at.X - host.X, dy = at.Y - host.Y, dz = at.Z - host.Z;
+            return std::sqrt(dx * dx + dy * dy + dz * dz) / 100.0;
         }
 
         bool budget()
@@ -85,16 +111,10 @@ namespace ZoneTrace
             if (!actor || now_ms() < g_quiet_until) return;
             auto cls = actor->GetClassPrivate()->GetName();
             if (noise(cls) || !budget()) return;
-            Vec at{NAN, NAN, NAN};
-            UFunctionCall fn(actor, STR("K2_GetActorLocation"));
-            if (auto* ret = fn ? fn.param<Vec>(STR("ReturnValue")) : nullptr)
-            {
-                fn.call();
-                at = *ret;
-            }
+            Vec at = location(actor);
             g_seen.insert(actor);
-            Output::send<LogLevel::Verbose>(STR("[Zone] {} + {} {} @ {:.0f} {:.0f} {:.0f}\n"), g_who, cls, actor->GetName(), static_cast<double>(at.X), static_cast<double>(at.Y),
-                                            static_cast<double>(at.Z));
+            Output::send<LogLevel::Verbose>(STR("[Zone] {} + {} {} @ {:.0f} {:.0f} {:.0f} d={:.0f}\n"), g_who, cls, actor->GetName(), static_cast<double>(at.X), static_cast<double>(at.Y),
+                                            static_cast<double>(at.Z), host_distance_m(at));
         }
 
         // Исчезновение — и тех, что пришли из сейва (сломанный щит, взятый предмет, разведка зоны B): у них появления в логе нет.
@@ -106,17 +126,16 @@ namespace ZoneTrace
             if (!seen && now_ms() < g_quiet_until) return;
             auto cls = actor->GetClassPrivate()->GetName();
             if (!seen && (noise(cls) || !budget())) return;
-            Vec at{NAN, NAN, NAN};
-            UFunctionCall fn(actor, STR("K2_GetActorLocation"));
-            if (auto* ret = fn ? fn.param<Vec>(STR("ReturnValue")) : nullptr) fn.call(), at = *ret;
-            Output::send<LogLevel::Verbose>(STR("[Zone] {} - {} {} @ {:.0f} {:.0f} {:.0f}\n"), g_who, cls, actor->GetName(), static_cast<double>(at.X), static_cast<double>(at.Y),
-                                            static_cast<double>(at.Z));
+            Vec at = location(actor);
+            Output::send<LogLevel::Verbose>(STR("[Zone] {} - {} {} @ {:.0f} {:.0f} {:.0f} d={:.0f}\n"), g_who, cls, actor->GetName(), static_cast<double>(at.X), static_cast<double>(at.Y),
+                                            static_cast<double>(at.Z), host_distance_m(at));
         }
     } // namespace
 
     void install(bool is_host)
     {
         g_who = is_host ? L"Host" : L"Client";
+        g_is_host = is_host;
         g_begin = Hook::RegisterBeginPlayPostCallback([](Hook::TCallbackIterationData<void>&, AActor* actor) { on_begin(actor); },
                                                       {false, false, STR("PacificDriveCoop"), STR("ZoneTraceBegin")});
         g_end = Hook::RegisterEndPlayPostCallback([](Hook::TCallbackIterationData<void>&, AActor* actor, auto) { on_end(actor); },
@@ -217,6 +236,17 @@ namespace ZoneTrace
         if (!notify.empty()) Notify::push(Notify::Kind::Warn, "Zone differs: " + notify);
     }
 
+    // Реестр объектов зоны, шаг В4 (docs/sync/WORLD_REGISTRY.md): пока только лог. Ключ — класс + позиция в см: имена актёров у Client
+    // после загрузки — свежие GUID, которых нет в сейве Host (сейв 2026-11-21 14:58:41), так что общего имени нет. Сверка — tools/compare_world.py
+    static constexpr const TCHAR* RegistryClasses[] = {STR("BP_Hazard_Bollard_C"), STR("BP_Hazard_Tesla_C"), STR("BP_Spawn_Resource_Plasma_PlasmaGenerator_C"),
+                                                       STR("BP_Hazard_Landmine_C")};
+    static bool registry_class(const StringType& cls)
+    {
+        for (auto* c : RegistryClasses)
+            if (cls == c) return true;
+        return false;
+    }
+
     static void compare_send(const std::map<StringType, int>& counts)
     {
         g_mine.clear();
@@ -292,10 +322,19 @@ namespace ZoneTrace
         std::vector<UObject*> actors;
         Cached::find_settled(STR("Actor"), actors);
         std::map<StringType, int> counts;
+        static int census_no = 0;
+        ++census_no;
+        int registered = 0;
         for (auto* a : actors)
         {
             auto cls = a->GetClassPrivate()->GetName();
             if (census_noise(cls)) continue;
+            if (registry_class(cls))
+            {
+                Vec at = location(a);
+                if (!std::isnan(at.X))
+                    Output::send<LogLevel::Verbose>(STR("[World] {} #{} {} @ {} {} {}\n"), g_who, census_no, cls, std::lround(at.X), std::lround(at.Y), std::lround(at.Z)), ++registered;
+            }
             // предметы событий различаются только архетипом (у Client в зоне на один больше, RECON.md 6.53) — считаем по архетипам
             if (cls == STR("BP_GameplayEventItem_World_C"))
                 if (auto** inst = property<UObject*>(a, STR("Instance")); inst && *inst)
@@ -305,6 +344,7 @@ namespace ZoneTrace
                 }
             ++counts[cls];
         }
+        if (registered) Output::send<LogLevel::Verbose>(STR("[World] {} #{} всего {}\n"), g_who, census_no, registered);
         compare_send(counts);
         std::wstring line;
         int total = 0;

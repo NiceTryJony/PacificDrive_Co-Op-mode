@@ -6,8 +6,10 @@
 #include <Unreal/UObjectGlobals.hpp>
 
 #include "Game/Items.h"
+#include "Game/Cached.h"
 #include "Game/UFunctionCall.h"
 #include "Networking/Net.h"
+#include "Sync/WorldSync.h"
 
 #include <chrono>
 #include <cmath>
@@ -30,7 +32,7 @@ namespace AnchorSync
             float X, Y, Z;
         };
 
-        uint64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+        using RC::Unreal::Cached::now_ms;
 
         uint64_t g_loaded_ms = 0, g_last_poll_ms = 0;
         bool g_is_host = false;
@@ -230,14 +232,16 @@ namespace AnchorSync
             return out;
         }
 
-        bool generator_broken(UObject* g)
-        {
-            auto* broken = property<bool>(g, STR("Broken"));
-            return broken && *broken;
-        }
+    } // namespace — две функции ниже нужны и WorldSync (AnchorSync.h)
 
-        void break_generator(UObject* g)
-        {
+    bool generator_broken(UObject* g)
+    {
+        auto* broken = property<bool>(g, STR("Broken"));
+        return broken && *broken;
+    }
+
+    void break_generator(UObject* g)
+    {
             g_gen_broken[g] = true; // не принять за свою поломку
             if (auto* broken = property<bool>(g, STR("Broken"))) *broken = true;
             UFunctionCall show(g, STR("BeginPlay_FromLoad"));
@@ -245,17 +249,42 @@ namespace AnchorSync
             Vec p = location(g);
             Output::send<LogLevel::Verbose>(STR("[Generator] генератор у ({:.0f}, {:.0f}, {:.0f}) сломан у собеседника → ломаю у себя: {}\n"), static_cast<double>(p.X),
                                             static_cast<double>(p.Y), static_cast<double>(p.Z), show ? STR("готово") : STR("нет BeginPlay_FromLoad"));
+    }
+
+    namespace
+    {
+        // Вышка Tesla гаснет только по делегату OnHarvested своих генераторов (BP_Hazard_Tesla: OnPowerSourceHarvest → DeactivateTesla);
+        // наша поломка (Broken + BeginPlay_FromLoad) делегат не зовёт — гасим сами, когда все её генераторы сломаны (как решила бы игра).
+        // Пустой NearbyGenerators до скана тоже даёт «не работает» — поэтому только после ScannedForGenerators
+        void deactivate_unpowered_teslas()
+        {
+            std::vector<UObject*> teslas;
+            UObjectGlobals::FindAllOf(STR("BP_Hazard_Tesla_C"), teslas);
+            for (UObject* t : teslas)
+            {
+                auto* scanned = property<bool>(t, STR("ScannedForGenerators"));
+                auto* off = property<bool>(t, STR("Deactivated"));
+                if (!scanned || !*scanned || !off || *off) continue;
+                UFunctionCall powered(t, STR("ArePlasmaGeneratorsFunctional"));
+                auto* functional = powered ? powered.param<bool>(STR("Functional")) : nullptr;
+                if (!functional) continue;
+                powered.call();
+                if (*functional) continue;
+                UFunctionCall off_fn(t, STR("DeactivateTesla"));
+                if (off_fn) off_fn.call();
+                Vec p = location(t);
+                Output::send<LogLevel::Verbose>(STR("[Generator] вышка Tesla у ({:.0f}, {:.0f}, {:.0f}) без рабочих генераторов → гашу: {}\n"), static_cast<double>(p.X),
+                                                static_cast<double>(p.Y), static_cast<double>(p.Z), off_fn ? STR("готово") : STR("нет DeactivateTesla"));
+            }
         }
 
         void tick_generators(bool settled, uint64_t now)
         {
-            if (!Net::connected())
-            {
-                g_gen_broken.clear(); // после подключения Host перешлёт все сломанные заново
-                return;
-            }
+            if (!Net::connected()) g_gen_broken.clear(); // после подключения Host перешлёт все сломанные заново
             if (now - g_gen_poll_ms < GeneratorPollMs) return;
             g_gen_poll_ms = now;
+            deactivate_unpowered_teslas(); // по своему состоянию генераторов — и при старой, и при новой (WorldSync) синхронизации
+            if (!Net::connected() || WorldSync::enabled()) return;
             std::vector<UObject*> all = generators();
             for (size_t i = 0; i < g_gen_wanted.size();)
             {
@@ -306,6 +335,9 @@ namespace AnchorSync
                    // «шагающая» цепочка: у каждого ПК шла своим путём (тест 2026-11-10 07:34: Host 8128,28781 — Client 9684,29435);
                    // вариант _AnchorSpawn_ того же класса так уже синхронизируется (тест 2026-11-09)
                    cls == STR("BP_Hazard_Movement_Prong_C") ||
+                   // объём неисправности от якоря (HazardPullActors, events.md «D1»); базовый класс рождает ещё только пузырь MalfunctionVol —
+                   // тоже от Host. GEV_MachineMalfunction ставит подклассы (_ReverseSteering/_ReverseThrottle/_SteeringLocked) — их не трогаем
+                   cls == STR("BP_Hazard_MalfunctionVolume_C") ||
                    // шторм и портал выхода (экран гоблера создаёт их только у выбравшего выход, тест 0.17.9 19:29)
                    cls == STR("BP_ExitPortalSpawn_C") || cls == STR("BP_ZoneStormRoyale_C") ||
                    // пузыри пиявок; сами пиявки не шлём — их порождает пузырь. Зону события директора BP_LocationalEvent_C не шлём:

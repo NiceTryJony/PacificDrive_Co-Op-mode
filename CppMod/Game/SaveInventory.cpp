@@ -185,7 +185,10 @@ namespace SaveInventory
         }
         records.emplace_back(d->InventoryManager, mgr);
         Value ch = dst.find(d->CharacterManager)->Record;
-        if (const Value* cursor = src.find(s->CharacterManager)->Record.field("_data")->field("HotbarCursor")) set_data(ch, "HotbarCursor", *cursor);
+        // Улучшения игрока — тоже его: по ним игра после загрузки перекладывает рюкзак (RebuildPlayerUpgrades → Swap Inventory Safe,
+        // если раскладка не та) и меняет число ячеек; с улучшениями Host рюкзак Client перекладывался и ячейки сбивались
+        for (const char* key : {"HotbarCursor", "PlayerUpgradesUnlocked"})
+            if (const Value* v = src.find(s->CharacterManager)->Record.field("_data")->field(key)) set_data(ch, key, *v);
         records.emplace_back(d->CharacterManager, ch);
 
         // Важные (сюжетные) предметы: остаются те, что у цели не удалены, плюс пришедшие с инвентарём источника
@@ -209,6 +212,11 @@ namespace SaveInventory
                 records.emplace_back(crit, c);
                 crit_done = crit;
             }
+        Transfer result;
+        // shortcut: ячеек у цели меньше — привязки источника сверх них теряются (игра потом досоздаст ячейки пустыми); переносить контейнер ячеек целиком, если всплывёт
+        if (s->Shortcuts.size() > d->Shortcuts.size())
+            result.Warnings.push_back("ячеек быстрого выбора у источника " + std::to_string(s->Shortcuts.size()) + ", у цели " +
+                                      std::to_string(d->Shortcuts.size()) + " — привязки сверх не перенесены");
         for (size_t k = 0; k < d->Shortcuts.size(); ++k) // ячейки цели по номеру получают привязки источника
         {
             Value sc = dst.find(d->Shortcuts[k])->Record;
@@ -227,7 +235,6 @@ namespace SaveInventory
             std::vector<uint8_t> Bytes;
         };
         std::vector<Cut> cuts;
-        Transfer result;
         for (auto& o : dst.Objects)
         {
             if (!keep(o.Id)) continue;

@@ -19,9 +19,14 @@ namespace LaunchGate
         return in >> t && t >= now_sec - WindowSec && t <= now_sec + FutureSec;
     }
 
+    // Пропуск ищется от рабочей папки процесса: при старте мода это ещё корень игры (PenDriverPro.exe — из Steam и из лаунчера — запускает
+    // Shipping с папкой корня), а Binaries/Win64 игра делает рабочей позже. Из-за этого 2026-11-21 мод молча спал у обоих при живом пропуске.
+    // shortcut: два известных случая рабочей папки, а не путь от exe (windows.h конфликтует с заголовками UE4SS в dllmain); ярлык с другой папкой — не найдёт
     inline bool valid_now()
     {
         auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        return valid(L"ue4ss/Mods/PacificDriveCoop/launch.token", now); // рабочая папка игры — Binaries/Win64
+        for (const wchar_t* path : {L"PenDriverPro/Binaries/Win64/ue4ss/Mods/PacificDriveCoop/launch.token", L"ue4ss/Mods/PacificDriveCoop/launch.token"})
+            if (std::filesystem::exists(path)) return valid(path, now);
+        return false;
     }
 }

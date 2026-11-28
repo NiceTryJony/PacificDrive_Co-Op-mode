@@ -24,7 +24,7 @@ namespace QuirkSync
     {
         constexpr uint64_t PollMs = 1000, ResendMs = 10'000, SettleMs = 8000; // после загрузки карты причуды восстанавливаются из сейва
 
-        uint64_t now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+        using RC::Unreal::Cached::now_ms;
 
         uint64_t g_loaded_ms = 0, g_last_poll_ms = 0, g_last_sent_ms = 0;
         std::map<uint32_t, int> g_sent;                // Host: что последним отправлено

@@ -5,8 +5,17 @@
 #pragma once
 #include "Networking/Protocol.h"
 
+namespace RC::Unreal
+{
+    class UObject;
+}
+
 namespace AnchorSync
 {
+    // Плазменный генератор — для WorldSync (реестр зоны): сломан ли; сломать у себя так, как ломает сейв (без делегата сбора).
+    // Вышки Tesla без рабочих генераторов AnchorSync гасит сам в своём опросе
+    bool generator_broken(RC::Unreal::UObject* generator);
+    void break_generator(RC::Unreal::UObject* generator);
     void tick(bool is_host);
     void install(); // один раз при старте мода: перехват появления аномалий
     void on_map_loading(); // перед LoadMap: аномалии, появляющиеся при загрузке, — из сейва, их не трогаем

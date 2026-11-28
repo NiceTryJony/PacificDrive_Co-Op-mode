@@ -11,10 +11,12 @@
 #include "Game/UFunctionCall.h"
 #include "Notify.h"
 #include "Networking/Net.h"
+#include "Sync/Presence.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <format>
 #include <map>
@@ -34,6 +36,7 @@ using namespace RC::Unreal;
 // команды Host по этой стопке, — это пассажир взял/положил → TrunkTake/TrunkPut (со значениями). Host убирает/создаёт у себя;
 // на «взял» больше, чем у него есть, отвечает TrunkDenied, и Client убирает эти предметы у пассажира (спека 3.4.3, без дюпа).
 // Перенос из багажника в рюкзак переносит тот же экземпляр, Remove уничтожает и предмет в руке (RECON.md «6.12»).
+// Те же правила — для ящиков зоны рядом с игроками (места «@Z…», см. ZoneBase): так передаётся и «положил в ящик».
 namespace TrunkSync
 {
     namespace
@@ -65,7 +68,7 @@ namespace TrunkSync
         using ByKey = std::map<Key, Entry>;
 
         bool g_send_full = false;
-        int8_t g_seen[4] = {-1, -1, -1, -1}; // контейнер найден (1) / нет (0) / ещё не проверяли (-1) — в лог пишем только смену
+        int8_t g_seen[5] = {-1, -1, -1, -1, -1}; // по местам до StoragePlace: контейнер найден (1) / нет (0) / ещё не проверяли (-1) — в лог пишем только смену
         uint64_t g_last_poll_ms = 0, g_map_loaded_ms = 0;
         // Host
         std::map<Key, std::pair<Stack, uint16_t>> g_sent; // что Client уже знает
@@ -77,11 +80,7 @@ namespace TrunkSync
         ByKey g_prev;                                       // наш багажник в прошлый опрос — чтобы знать, какие именно предметы взяли
         std::map<Key, std::vector<FWeakObjectPtr>> g_taken; // взятые пассажиром (на случай отказа Host)
 
-        uint64_t now_ms()
-        {
-            using namespace std::chrono;
-            return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        }
+        using RC::Unreal::Cached::now_ms;
 
         // Станция регенерации деталей в гараже — второй контейнер с теми же правилами: её стопки отличаются префиксом пути (пакеты те же)
         // Гоблер машины — третий: в нём лежат скормленные якоря (это и есть заряд kLIM; BP_InventoryManager_C.Inventory_Gobbler)
@@ -93,21 +92,56 @@ namespace TrunkSync
             IncubatorPlace,
             GobblerPlace,
             RouteTunerPlace, // настройщик маршрута (BP_Garage_RouteTuner_C): карты маршрута лежат в его InventoryContainer, не в списке GetGarageStationContainers (проба 2026-11-18)
+            // останки машины после проваленной поездки (BP_Lootable_Tombstone_C, один на участок; recon/reference/loot.md «D2»): детали в слотах,
+            // контейнер EquipmentContainer — UNamedItemContainer, как у шкафов деталей. Номер места в сеть не идёт — только префикс
+            TombstonePlace,
             StoragePlace
         };
+        static_assert(std::size(g_seen) == StoragePlace);
         // Шкафы деталей гаража (BP_Garage_InventoryParts_C, контейнер — актёра NamedPartsContainer) — места LockerBase + j, префикс «@L<j>:»,
         // j — номер шкафа по порядку (X, Y) позиции актёра: id и порядок массива игры между сессиями меняются (тест 2026-11-12)
         constexpr int MaxStorages = 256;
         constexpr int MaxLockers = 8;
         constexpr int LockerBase = StoragePlace + MaxStorages;
-        constexpr std::string_view PlacePrefix[StoragePlace] = {"", "@I:", "@G:", "@R:"};
+        constexpr std::string_view PlacePrefix[StoragePlace] = {"", "@I:", "@G:", "@R:", "@T:"};
+
+        // Ящики зоны (BP_Lootable_Base_C: ящики, шкафчики, мусорки…; recon/reference/loot.md «D2») — места ZoneBase + i, i — номер в списке
+        // активных: ближе ActiveCm к своему игроку или к собеседнику (Presence::mate). Префикс «@Z<x>_<y>_<z>:» — позиция ящика у того,
+        // кто шлёт, см; принятый путь переводим на свой ящик (ближайший в CrateMatchCm). Взятие из ящиков раньше вёл LootSync шаг 3
+        constexpr int ZoneBase = LockerBase + MaxLockers;
+        constexpr int NoPlace = ZoneBase + 1'000'000; // ящик зоны не активен или не найден — места нет
+        constexpr float ActiveCm = 800, CrateMatchCm = 150;
+        constexpr uint64_t CrateScanMs = 4000, PendingMaxMs = 600'000;
+        struct Vec3
+        {
+            float X, Y, Z;
+        };
+        struct Crate
+        {
+            FWeakObjectPtr Actor;
+            Vec3 Pos;
+            std::string Name; // «@Z<x>_<y>_<z>:»
+        };
+        std::vector<Crate> g_crates; // все ящики, что сейчас есть у нас (обновляется раз в CrateScanMs)
+        std::vector<Crate> g_active; // активные в этот опрос — места ZoneBase + i
+        std::set<std::string> g_active_prev; // Client: имена активных в прошлый опрос — кто вошёл/вышел
+        uint64_t g_crates_ms = 0;
+
         std::string prefix_of(int place)
         {
             if (place < StoragePlace) return std::string(PlacePrefix[place]);
+            if (place >= ZoneBase) return place - ZoneBase < static_cast<int>(g_active.size()) ? g_active[place - ZoneBase].Name : std::string("@Z?:");
             return place >= LockerBase ? std::format("@L{}:", place - LockerBase) : std::format("@S{}:", place - StoragePlace);
         }
         int place_of(const std::string& path)
         {
+            if (path.starts_with("@Z"))
+            {
+                auto colon = path.find(':');
+                for (size_t i = 0; colon != std::string::npos && i < g_active.size(); ++i)
+                    if (path.compare(0, colon + 1, g_active[i].Name) == 0) return ZoneBase + static_cast<int>(i);
+                return NoPlace;
+            }
             if (path.starts_with("@S") || path.starts_with("@L"))
             {
                 // номер из сети: не число или вне диапазона — считаем багажником, такой архетип просто не найдётся
@@ -266,6 +300,15 @@ namespace TrunkSync
             return tuner;
         }
 
+        Trunk find_tombstone()
+        {
+            static Cached::First tombstone{STR("BP_Lootable_Tombstone_C")};
+            Trunk t{tombstone.get()};
+            auto** container = t.car ? property<UObject*>(t.car, STR("EquipmentContainer")) : nullptr;
+            if (container && *container) t.container = *container, t.named = true;
+            return t;
+        }
+
         std::vector<FWeakObjectPtr> g_storages; // хранилища гаража в порядке списка игры
         bool g_storages_frozen = false;
 
@@ -324,11 +367,73 @@ namespace TrunkSync
             return g_lockers_frozen;
         }
 
-        // Все места: багажник, станция, гоблер, дальше хранилища гаража по номерам, с LockerBase — шкафы деталей
-        // (container == nullptr — места сейчас нет)
+        bool location(UObject* actor, Vec3& out)
+        {
+            UFunctionCall fn(actor, STR("K2_GetActorLocation"));
+            auto* ret = fn ? fn.param<Vec3>(STR("ReturnValue")) : nullptr;
+            if (!ret) return false;
+            fn.call();
+            out = *ret;
+            return true;
+        }
+
+        // shortcut: имя ящика — позиция при последнем обходе; сдвинутый (сбитый машиной) ящик получает новое имя и опору заново
+        void refresh_crates(bool is_host)
+        {
+            if (now_ms() - g_crates_ms < CrateScanMs) return;
+            g_crates_ms = now_ms();
+            std::vector<UObject*> actors;
+            Cached::find_settled(STR("BP_Lootable_Base_C"), actors, is_host);
+            g_crates.clear();
+            for (auto* actor : actors)
+            {
+                Vec3 p{};
+                // в начале координат — служебные объекты не из мира (как в LootSync)
+                if (!location(actor, p) || std::fabs(p.X) + std::fabs(p.Y) + std::fabs(p.Z) < 100) continue;
+                g_crates.push_back({FWeakObjectPtr(actor), p, std::format("@Z{}_{}_{}:", std::lround(p.X), std::lround(p.Y), std::lround(p.Z))});
+            }
+        }
+
+        void refresh_active()
+        {
+            g_active.clear();
+            Vec3 me{};
+            UObject* character = Cached::character();
+            bool have_me = character && location(character, me);
+            const Coop::PoseBody* mate = Presence::mate();
+            auto near = [](const Vec3& a, float x, float y, float z) {
+                float dx = a.X - x, dy = a.Y - y, dz = a.Z - z;
+                return dx * dx + dy * dy + dz * dz <= ActiveCm * ActiveCm;
+            };
+            for (auto& crate : g_crates)
+                if (crate.Actor.Get() && ((have_me && near(crate.Pos, me.X, me.Y, me.Z)) || (mate && near(crate.Pos, mate->X, mate->Y, mate->Z))))
+                    g_active.push_back(crate);
+        }
+
+        // «@Z<x>_<y>_<z>:» собеседника → свой ящик (ближайший в CrateMatchCm). false — такого ящика у нас сейчас нет (не загружен)
+        bool localize(std::string& path)
+        {
+            if (!path.starts_with("@Z")) return true;
+            int x = 0, y = 0, z = 0;
+            auto colon = path.find(':');
+            if (colon == std::string::npos || std::sscanf(path.c_str(), "@Z%d_%d_%d:", &x, &y, &z) != 3) return false;
+            const Crate* best = nullptr;
+            float best_d2 = CrateMatchCm * CrateMatchCm;
+            for (auto& crate : g_crates)
+            {
+                float dx = crate.Pos.X - x, dy = crate.Pos.Y - y, dz = crate.Pos.Z - z, d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 <= best_d2 && crate.Actor.Get()) best = &crate, best_d2 = d2;
+            }
+            if (!best) return false;
+            path = best->Name + path.substr(colon + 1);
+            return true;
+        }
+
+        // Все места: багажник, станция, гоблер, дальше хранилища гаража по номерам, с LockerBase — шкафы деталей, с ZoneBase — активные
+        // ящики зоны (container == nullptr — места сейчас нет)
         std::vector<Trunk> find_places()
         {
-            std::vector<Trunk> places{find_trunk(), find_incubator(), find_gobbler(), find_route_tuner()};
+            std::vector<Trunk> places{find_trunk(), find_incubator(), find_gobbler(), find_route_tuner(), find_tombstone()};
             UObject* context = Cached::car(); // контекст мира для создания предметов
             if (!context) context = places[IncubatorPlace].car;
             if (g_storages_frozen)
@@ -343,6 +448,17 @@ namespace TrunkSync
             {
                 places.resize(LockerBase);
                 for (auto& weak : g_lockers) places.push_back(Trunk{context, nullptr, context ? weak.Get() : nullptr, true});
+            }
+            if (!g_active.empty())
+            {
+                places.resize(ZoneBase);
+                for (auto& crate : g_active)
+                {
+                    // контекст мира для создания предметов — сам ящик; компонента нет: кладём в UItemContainer, как в хранилища гаража
+                    UObject* actor = crate.Actor.Get();
+                    auto** container = actor ? property<UObject*>(actor, STR("InventoryContainer")) : nullptr;
+                    places.push_back(Trunk{actor, nullptr, container && *container ? *container : nullptr});
+                }
             }
             return places;
         }
@@ -379,7 +495,7 @@ namespace TrunkSync
         {
             ByKey by_key;
             const std::string prefix = prefix_of(place);
-            if (place >= LockerBase)
+            if ((place >= LockerBase && place < ZoneBase) || place == TombstonePlace)
             {
                 for (auto* item : named_items(container))
                 {
@@ -543,9 +659,14 @@ namespace TrunkSync
         {
             auto name = Items::wide(stack.Path.substr(stack.Path.rfind('.') + 1));
             // в логе видно, где лежит
-            if (int place = place_of(stack.Path); place >= LockerBase) name.insert(0, std::format(STR("[шкаф {}] "), place - LockerBase));
+            if (stack.Path.starts_with("@Z")) name.insert(0, Items::wide("[ящик " + stack.Path.substr(2, stack.Path.find(':') - 2) + "] "));
+            else if (int place = place_of(stack.Path); place >= LockerBase) name.insert(0, std::format(STR("[шкаф {}] "), place - LockerBase));
             else if (place >= StoragePlace) name.insert(0, std::format(STR("[хранилище {}] "), place - StoragePlace));
-            else if (place != TrunkPlace) name.insert(0, place == IncubatorPlace ? STR("[станция] ") : place == RouteTunerPlace ? STR("[настройщик маршрута] ") : STR("[гоблер] "));
+            else if (place != TrunkPlace)
+                name.insert(0, place == IncubatorPlace    ? STR("[станция] ")
+                               : place == RouteTunerPlace ? STR("[настройщик маршрута] ")
+                               : place == TombstonePlace  ? STR("[останки машины] ")
+                                                          : STR("[гоблер] "));
             for (auto& v : stack.Values) name += Items::wide(" " + text_of(v));
             return name;
         }
@@ -559,6 +680,13 @@ namespace TrunkSync
             {
                 remove_last(have, now - want);
                 Output::send<LogLevel::Verbose>(STR("[TrunkSync] {}: убрано {}, осталось {}\n"), describe(stack), now - want, want);
+                return true;
+            }
+            if (place_of(stack.Path) == TombstonePlace)
+            {
+                // В останки не добавляем (слот по типу детали, AddItem — в первую пустую); засчитываем как есть, иначе опрос принял бы разницу за «пассажир взял»
+                g_known[key] = static_cast<uint16_t>(now);
+                Output::send<LogLevel::Warning>(STR("[TrunkSync] {}: у Host больше на {} — в останки не добавляю\n"), describe(stack), want - now);
                 return true;
             }
             auto added = add_new(trunk, stack, want - now, context);
@@ -575,12 +703,31 @@ namespace TrunkSync
             return added.Count == want - now;
         }
 
-        // Host: пассажир взял/положил
-        void on_request(Coop::PacketId id, uint16_t count, const Stack& stack)
+        // Host: запросы пассажира по ящику зоны, которого у нас сейчас нет (у Host дальние ящики не загружены) — ждут его появления.
+        // Отказ здесь не шлём: ящик рядом с пассажиром, у него он настоящий
+        struct Pending
         {
-            int place = place_of(stack.Path);
+            Coop::PacketId Id;
+            uint16_t Count;
+            Stack Stack;
+            uint64_t Since;
+        };
+        std::vector<Pending> g_pending;
+
+        // Host: пассажир взял/положил
+        void on_request(Coop::PacketId id, uint16_t count, const Stack& remote)
+        {
+            Stack stack = remote;
+            const bool zone = stack.Path.starts_with("@Z");
+            int place = zone && !localize(stack.Path) ? NoPlace : place_of(stack.Path);
             auto places = find_places();
             auto trunk = place < static_cast<int>(places.size()) ? places[place] : Trunk{};
+            if (!trunk.container && zone)
+            {
+                g_pending.push_back({id, count, stack, now_ms()});
+                Output::send<LogLevel::Verbose>(STR("[TrunkSync] пассажир: {} {} × {} — ящика у Host пока нет, жду\n"), id == Coop::TrunkTake ? STR("взял") : STR("положил"), describe(stack), count);
+                return;
+            }
             if (!trunk.container)
             {
                 // нет багажника (станции) — «взял» отклоняем целиком (у пассажира не должно появиться ничего), «положил» теряется
@@ -589,6 +736,15 @@ namespace TrunkSync
                 return;
             }
             auto items = read_items(trunk.container, place);
+            if (id == Coop::TrunkPut && place == TombstonePlace)
+            {
+                // Останки: детали стоят в слотах по типу, AddItem в первую пустую ячейку поставил бы дверь в слот колеса — не кладём,
+                // Client узнает настоящее число (shortcut: лишнее у пассажира убирается, как при «не легло» ниже)
+                size_t have = items.contains(key_of(stack)) ? items[key_of(stack)].Items.size() : 0;
+                Net::send_trunk(Coop::TrunkItem, static_cast<uint16_t>(have), stack.Path, stack.Values);
+                Output::send<LogLevel::Warning>(STR("[TrunkSync] пассажир положил {} × {} в останки машины — не принято\n"), describe(stack), count);
+                return;
+            }
             if (id == Coop::TrunkTake)
             {
                 size_t taken = remove_last(items[key_of(stack)].Items, count);
@@ -685,6 +841,7 @@ namespace TrunkSync
             if (id == Coop::TrunkTake || id == Coop::TrunkPut) on_request(id, count, stack);
             return;
         }
+        localize(stack.Path); // ящик зоны Host → свой; нет такого — путь Host остаётся, tick переведёт, когда ящик появится
         if (id == Coop::TrunkDenied) on_denied(count, stack);
         if (id != Coop::TrunkItem) return;
         auto key = key_of(stack);
@@ -715,6 +872,11 @@ namespace TrunkSync
         g_lockers.clear();
         g_lockers_frozen = false;
         g_lockers_retry_ms = 0;
+        g_crates.clear();
+        g_active.clear();
+        g_active_prev.clear();
+        g_crates_ms = 0;
+        g_pending.clear();
     }
 
     void tick(bool is_host)
@@ -733,14 +895,73 @@ namespace TrunkSync
             g_send_full = true;
             g_baseline = false;
         }
+        refresh_crates(is_host);
+        refresh_active();
+        std::set<std::string> fresh_crates; // Client: ящики, вошедшие в опрос сейчас, — их содержимое берём опорой (как хранилища выше)
+        if (!is_host)
+        {
+            std::set<std::string> now_names;
+            for (auto& crate : g_active) now_names.insert(crate.Name);
+            for (auto& name : g_active_prev)
+                if (!now_names.contains(name)) // ушёл из опроса — опору забываем, при возвращении снимем заново
+                {
+                    auto gone = [&](auto& kv) { return kv.first.starts_with(name); };
+                    // присланное Host-ом и ещё не применённое оставляем: его g_known — уже число Host, иначе после применения опрос принял бы разницу за пассажира
+                    std::erase_if(g_known, [&](auto& kv) { return gone(kv) && !g_wanted.contains(kv.first); });
+                    std::erase_if(g_prev, gone);
+                    std::erase_if(g_taken, gone);
+                }
+            for (auto& name : now_names)
+                if (!g_active_prev.contains(name)) fresh_crates.insert(name);
+            g_active_prev = std::move(now_names);
+            // Присланное Host-ом по ящику, которого у нас тогда не было (или он был не в опросе), — переводим на свой ящик
+            for (auto it = g_wanted.begin(); it != g_wanted.end();)
+            {
+                Stack s = it->second.first;
+                if (!s.Path.starts_with("@Z") || place_of(s.Path) != NoPlace || !localize(s.Path) || s.Path == it->second.first.Path)
+                {
+                    ++it;
+                    continue;
+                }
+                uint16_t count = it->second.second;
+                g_known.erase(it->first);
+                g_attempts.erase(it->first);
+                it = g_wanted.erase(it);
+                auto key = key_of(s);
+                g_wanted[key] = {s, count};
+                g_known[key] = count;
+            }
+        }
+        else if (!g_pending.empty())
+        {
+            // Host: отложенные запросы пассажира — ящик появился? (сначала собираем, потом зовём: on_request может отложить снова)
+            std::vector<Pending> ready;
+            for (auto it = g_pending.begin(); it != g_pending.end();)
+            {
+                std::string p = it->Stack.Path;
+                if (localize(p) && place_of(p) != NoPlace)
+                {
+                    ready.push_back(*it);
+                    it = g_pending.erase(it);
+                }
+                else if (now - it->Since > PendingMaxMs)
+                {
+                    Output::send<LogLevel::Warning>(STR("[TrunkSync] пассажир: {} × {} — ящик у Host так и не появился, запрос снят\n"), describe(it->Stack), it->Count);
+                    it = g_pending.erase(it);
+                }
+                else ++it;
+            }
+            for (auto& r : ready) on_request(r.Id, r.Count, r.Stack);
+        }
         auto places = find_places();
         for (int place = TrunkPlace; place < StoragePlace; ++place)
         {
             int8_t found = places[place].container != nullptr;
             if (found == g_seen[place]) continue;
             g_seen[place] = found;
-            static const TCHAR* names[StoragePlace] = {STR("багажник"), STR("станция регенерации"), STR("гоблер"), STR("настройщик маршрута")};
-            auto* slots = found ? property<Items::RawArray>(places[place].container, STR("Slots")) : nullptr;
+            static const TCHAR* names[StoragePlace] = {STR("багажник"), STR("станция регенерации"), STR("гоблер"), STR("настройщик маршрута"), STR("останки машины")};
+            // у именованного контейнера (останки) Slots — TMap, сырое чтение роняло игру (0.17.12/13) — число ячеек не пишем
+            auto* slots = found && !places[place].named ? property<Items::RawArray>(places[place].container, STR("Slots")) : nullptr;
             Output::send<LogLevel::Verbose>(STR("[TrunkSync] {}: {}{}\n"), names[place], found ? STR("контейнер найден, ячеек ") : STR("контейнера нет (не в гараже / не установлена)"), found && slots ? std::to_wstring(slots->Num) : std::wstring{});
         }
         if (std::none_of(std::begin(places), std::end(places), [](const Trunk& t) { return t.container != nullptr; })) return;
@@ -800,7 +1021,13 @@ namespace TrunkSync
                 if (!g_known.contains(key)) g_known[key] = static_cast<uint16_t>(entry.Items.size());
             g_baseline = true;
         }
-        else detect_passenger(items);
+        else
+        {
+            for (auto& [key, entry] : items) // ящик зоны вошёл в опрос: его содержимое — опора, не «пассажир положил»
+                if (key.starts_with("@Z") && !g_known.contains(key) && fresh_crates.contains(key.substr(0, key.find(':') + 1)))
+                    g_known[key] = static_cast<uint16_t>(entry.Items.size());
+            detect_passenger(items);
+        }
 
         uint8_t context = create_context(items);
         bool applied = false; // меняли багажник — g_prev перечитать; нет — он такой же, как items (второе чтение тысяч предметов не нужно)
@@ -838,12 +1065,15 @@ namespace TrunkSync
     // Ctrl+F6 (Diag): что лежит в багажнике, станции и гоблере — число предметов и стопок
     void describe()
     {
-        static const TCHAR* names[StoragePlace] = {STR("багажник"), STR("станция"), STR("гоблер"), STR("настройщик маршрута")};
+        static const TCHAR* names[StoragePlace] = {STR("багажник"), STR("станция"), STR("гоблер"), STR("настройщик маршрута"), STR("останки машины")};
         auto places = find_places();
         for (int place = 0; place < static_cast<int>(places.size()); ++place)
         {
             auto& trunk = places[place];
-            auto name = place < StoragePlace ? std::wstring(names[place]) : place >= LockerBase ? std::format(STR("шкаф {}"), place - LockerBase) : std::format(STR("хранилище {}"), place - StoragePlace);
+            auto name = place < StoragePlace ? std::wstring(names[place])
+                        : place >= ZoneBase  ? Items::wide("ящик зоны " + prefix_of(place))
+                        : place >= LockerBase ? std::format(STR("шкаф {}"), place - LockerBase)
+                                              : std::format(STR("хранилище {}"), place - StoragePlace);
             if (!trunk.container)
             {
                 if (place < StoragePlace) Output::send<LogLevel::Verbose>(STR("[Diag] {}: контейнера нет\n"), name);
