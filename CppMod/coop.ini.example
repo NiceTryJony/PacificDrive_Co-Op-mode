@@ -12,6 +12,12 @@ seat_z=40
 seat_right_x=-95
 seat_right_y=0
 seat_right_z=40
+; Место водителя для куклы Host у Client (поза PD_Driving): x/y/z от места водителя, см; yaw/roll — градусы, не зеркалится
+driver_x=0
+driver_y=0
+driver_z=-41.1
+driver_yaw=-90
+driver_roll=0
 ; Пока Client сидит, нажимать можно только двери и экран Гобблера (0 — отключить)
 restrict_interactions=1
 ; Камера сидящего пассажира поворачивается вместе с машиной, горизонт ровный (0 — камера стоит на месте, как в игре)
@@ -28,6 +34,8 @@ hand_fx=0
 hand_scale=0.5
 ; Высадка (Ctrl+E): на сколько см от оси машины в сторону, с которой сидели (0 — штатная точка игры, ставит на крышу)
 exit_side_cm=230
+; Колесо жестов: зажать клавишу (A–Z, 0–9, F1–F12) — камера замирает, мышь выбирает жест, отпустил — жест уходит собеседнику (по умолчанию J)
+gesture_key=J
 ; HUD (Lua, применяется сразу при изменении файла; docs/design/HUD_PLAN.md): hud=0 — выключить
 ; hud_mode: lamp|compact|standard|detailed — размер при старте (в игре — клавиша hud_key: h|j|k|none, с Ctrl)
 ; hud_corner: tl|tr|bl|br; hud_text — размер в процентах (60..160); hud_bg — тёмность плашки (30..100); hud_fade=0 — не приглушать
@@ -50,3 +58,25 @@ hud_mate_fade_start=50
 hud_mate_fade_end=75
 hud_banner=1
 hud_motion=full
+; Камера (лаунчер: вкладка Camera; подхватывается на ходу). FOV от скорости: с fov_start км/ч до fov_full км/ч плавно растёт на fov_boost градусов,
+; но не шире fov_cap. fov_kick — всплеск на разгоне/торможении (градусы, 0 — выкл). cam_smooth: soft|bal|sharp — как быстро реагирует картинка
+fov_on=0
+fov_start=10
+fov_full=100
+fov_boost=15
+fov_cap=145
+fov_kick=8
+cam_smooth=bal
+; Крен камеры пассажира в поворотах (только Client): lean_max — максимум в градусах, lean_from — с какой скорости (км/ч)
+lean_on=0
+lean_max=10
+lean_from=10
+; Посадка пассажира: с какого расстояния от машины можно сесть (см, 100..1500) и сколько мс он идёт к сиденью (300..3000)
+seat_range_cm=600
+seat_walk_ms=900
+; Машина Host у Client: car_interp_ms — задержка плавного показа (50..500 мс; больше — глаже при плохой связи); car_stale_s — через сколько секунд молчания Host машине возвращается физика (2..30)
+car_interp_ms=100
+car_stale_s=5
+; Автосохранение Host: после загрузки карты и затихания спавна (autosave_quiet_s секунд, 1..10) зона сохраняется и уходит Client. 0 — только Ctrl+F10
+autosave=1
+autosave_quiet_s=2

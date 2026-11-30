@@ -57,7 +57,7 @@ namespace PassengerSync
             Vec X, Y, Z;
         };
 
-        constexpr float MaxSeatDistance = 600;     // см от машины, с которого можно просить посадку
+        float MaxSeatDistance = 600;               // см от машины, с которого можно просить посадку (coop.ini: seat_range_cm)
         const TCHAR* SeatSlot[2] = {STR("SLOT_BackSeatLeft"), STR("SLOT_BackSeatRight")};
         constexpr uint8_t MoveWalking = 1; // EMovementMode::MOVE_Walking
         constexpr uint64_t GuardIntervalMs = 200;
@@ -493,7 +493,7 @@ namespace PassengerSync
             uint64_t t0 = 0;
             Vec start{}, door{}, finish{}; // enter: все в осях машины; exit: start и door в осях машины, finish — мир
         } g_anim;
-        constexpr uint64_t AnimMs = 900;
+        float AnimMs = 900; // сколько идёт к сиденью (coop.ini: seat_walk_ms)
         constexpr float DoorSideCm = 95;     // шарниры задних дверей (замер 2026-11-06: y = −95 / +94)
         constexpr float AnimMaxStartCm = 450; // дальше — не ходим, как раньше: телепорт с затемнением
         constexpr float DoorLegShare = 0.55f; // доля времени на путь до порога
@@ -793,6 +793,8 @@ namespace PassengerSync
         // Наклон и крен взгляда не трогаем — горизонт остаётся ровным, куда смотрит игрок внутри машины, сохраняется
         bool g_camera_follow = true;
         float g_last_car_yaw = NAN;
+        float g_yaw_rate_dps = 0; // сглаженная скорость поворота куклы-машины, °/с (плюс — вправо); для крена камеры
+        uint64_t g_yaw_ms = 0;
 
         struct Rotator
         {
@@ -810,6 +812,12 @@ namespace PassengerSync
             float delta = std::isnan(g_last_car_yaw) ? 0.f : yaw - g_last_car_yaw;
             g_last_car_yaw = yaw;
             delta = std::remainder(delta, 360.f); // переход через ±180
+            {
+                uint64_t t = now_ms();
+                float dt = static_cast<float>(t - g_yaw_ms) / 1000.f;
+                g_yaw_ms = t;
+                if (dt > 0.001f && dt < 0.2f && std::fabs(delta) < 45.f) g_yaw_rate_dps += (delta / dt - g_yaw_rate_dps) * (1.f - std::exp(-dt / 0.25f));
+            }
             // больше 45° за кадр — не поворот, а телепорт машины (сброс, новая зона): камеру не дёргаем
             if (std::fabs(delta) < 0.001f || std::fabs(delta) > 45.f) return;
             auto** controller = property<UObject*>(character, STR("Controller"));
@@ -825,7 +833,190 @@ namespace PassengerSync
         }
     } // namespace
 
+    namespace
+    {
+        // FOV растёт со скоростью: от FovStartKmh ничего, к FovFullKmh +FovBoostDeg, плавно (сглажены и скорость, и сам прирост).
+        // shortcut: пороги константами, не в coop.ini — вынести, когда понравятся на глаз
+        // Плюс «толчок» на разгоне/торможении: kick = Gain·(быстрая скорость − медленная) в км/ч → градусы, то есть полосовой фильтр
+        // скорости: в начале разгона резкий всплеск, потом гаснет до обычного прироста от скорости; при торможении — обратный
+        // Значения приходят из coop.ini (apply_config); здесь — те же умолчания
+        bool FovOn = true, LeanOn = true;
+        float FovStartKmh = 10, FovFullKmh = 100, FovBoostDeg = 15, FovCeilingDeg = 145;
+        float FovKickGain = 0.7f, FovKickMaxDeg = 8;
+        float SpeedTauSec = 1.5f, FastSpeedTauSec = 0.4f, OutTauSec = 0.25f;
+        constexpr float MaxSaneCmPerSec = 8000; // быстрее — телепорт машины, замер выбрасываем
+
+        Cached::First g_car_manager{STR("BP_CarManager_C")};
+        Cached::First g_user_settings{STR("DrivingGameUserSettings")};
+        uint64_t g_prev_ms = 0;
+        float g_speed_cms = 0, g_speed_fast_cms = 0, g_boost = 0; // медленная и быстрая скорость; g_boost — последний результат
+        bool g_host_fov_on = false;
+        float g_base_player_fov = -1; // Client: PlayerFOV игрока до нашей подмены (-1 — не подменяли)
+
+        // Скорость машины, см/с: у Host — штатная GetVelocity, у Client — то, что прислал Host (разность позиций куклы даёт шум)
+        bool car_speed_cms(UObject* car, bool puppet, float& out)
+        {
+            if (puppet) return CarSync::puppet_speed_cms(out);
+            UFunctionCall get_vel(car, STR("GetVelocity"));
+            auto* v = get_vel ? get_vel.param<Vec>(STR("ReturnValue")) : nullptr;
+            if (!v) return false;
+            get_vel.call();
+            out = std::sqrt(v->X * v->X + v->Y * v->Y + v->Z * v->Z);
+            return true;
+        }
+
+        // Прирост FOV (градусы) для машины по её скорости; вызывать раз в кадр
+        float fov_boost(UObject* car, bool puppet)
+        {
+            float inst = 0;
+            if (!car_speed_cms(car, puppet, inst)) return g_boost;
+            uint64_t now = now_ms();
+            float dt = static_cast<float>(now - g_prev_ms) / 1000.f;
+            if (g_prev_ms != 0 && dt > 0.0005f && dt < 0.5f)
+            {
+                if (inst < MaxSaneCmPerSec)
+                {
+                    g_speed_cms += (inst - g_speed_cms) * (1.f - std::exp(-dt / SpeedTauSec));
+                    g_speed_fast_cms += (inst - g_speed_fast_cms) * (1.f - std::exp(-dt / FastSpeedTauSec));
+                }
+                float t = std::clamp((g_speed_cms * 0.036f - FovStartKmh) / (FovFullKmh - FovStartKmh), 0.f, 1.f);
+                float gate = std::clamp((g_speed_fast_cms * 0.036f - FovStartKmh) / 10.f, 0.f, 1.f); // на малой скорости толчка нет
+                float kick = std::clamp(FovKickGain * (g_speed_fast_cms - g_speed_cms) * 0.036f, -FovKickMaxDeg, FovKickMaxDeg) * gate;
+                float target = FovBoostDeg * t * t * (3 - 2 * t) + kick;
+                g_boost += (target - g_boost) * (1.f - std::exp(-dt / OutTauSec)); // последнее сглаживание: ни один всплеск не бывает ступенькой
+            }
+            g_prev_ms = now;
+            return g_boost;
+        }
+
+        // Боковая перегрузка Client: крен камеры в сторону, противоположную повороту. Перегрузка ~ скорость × скорость поворота:
+        // долгий поворот держит крен, короткий манёвр отпускает сам (сглаживание). Ниже RollMinKmh перегрузок нет.
+        // shortcut: константами; знак крена подобран по логике UE (roll+ = правый бок вниз), проверить в игре
+        float RollGain = 0.004f, RollMaxDeg = 10, RollMinKmh = 10;
+        constexpr float RollTauSec = 0.25f;
+        float g_roll = 0;
+        uint64_t g_roll_ms = 0;
+        bool g_roll_applied = false;
+
+        void set_control_roll(UObject* character, float roll)
+        {
+            auto** controller = property<UObject*>(character, STR("Controller"));
+            if (!controller || !*controller) return;
+            UFunctionCall get_view(*controller, STR("GetControlRotation"));
+            auto* view = get_view ? get_view.param<Rot>(STR("ReturnValue")) : nullptr;
+            UFunctionCall set_view(*controller, STR("SetControlRotation"));
+            auto* new_view = set_view ? set_view.param<Rot>(STR("NewRotation")) : nullptr;
+            if (!view || !new_view) return;
+            get_view.call();
+            if (std::fabs(view->Roll - roll) < 0.01f) return;
+            *new_view = {view->Pitch, view->Yaw, roll};
+            set_view.call();
+        }
+
+        void camera_roll(UObject* character)
+        {
+            uint64_t now = now_ms();
+            float dt = static_cast<float>(now - g_roll_ms) / 1000.f;
+            g_roll_ms = now;
+            if (dt <= 0.0005f || dt > 0.5f) return;
+            float kmh = g_speed_fast_cms * 0.036f;
+            float gate = std::clamp((kmh - RollMinKmh) / 10.f, 0.f, 1.f);
+            float target = std::clamp(-RollGain * kmh * g_yaw_rate_dps, -RollMaxDeg, RollMaxDeg) * gate;
+            g_roll += (target - g_roll) * (1.f - std::exp(-dt / RollTauSec));
+            set_control_roll(character, g_roll);
+            g_roll_applied = true;
+            static uint64_t last_log = 0;
+            if (now - last_log > 1000)
+            {
+                last_log = now;
+                Output::send<LogLevel::Verbose>(STR("[Passenger] крен: скорость {:.0f} км/ч, поворот {:.1f}°/с, цель {:.2f}°, крен {:.2f}°\n"), kmh, g_yaw_rate_dps, target, g_roll);
+            }
+        }
+
+        void camera_roll_restore()
+        {
+            if (!g_roll_applied) return;
+            g_roll_applied = false;
+            g_roll = 0;
+            if (UObject* character = own_character()) set_control_roll(character, 0);
+        }
+
+        void fov_reset_state() { g_prev_ms = 0, g_speed_cms = 0, g_speed_fast_cms = 0, g_boost = 0; }
+
+        void set_car_fov_overwrite(UObject* manager, bool on, float value)
+        {
+            UFunctionCall fn(manager, STR("SetFOVOverwriteAmountAndValue"));
+            if (!fn) return;
+            *fn.param<bool>(STR("Set Value")) = on;
+            *fn.param<float>(STR("FOV Overwrite Value")) = value;
+            *fn.param<bool>(STR("Set Overwite Amount")) = true;
+            *fn.param<float>(STR("Normalized FOV Overwite Amount")) = on ? 1.f : 0.f;
+            fn.call();
+        }
+
+        // Host: пока сидит за рулём, штатный конвейер FOV машины получает «CarFOV + прирост»
+        void fov_host()
+        {
+            UObject* car = Cached::car();
+            auto* in_car = property<float>(Cached::character(), STR("PercentInCar"));
+            UObject* manager = g_car_manager.get();
+            UObject* settings = g_user_settings.get();
+            auto* car_fov = settings ? property<float>(settings, STR("CarFOV")) : nullptr;
+            if (FovOn && car && in_car && *in_car > 0.5f && manager && car_fov)
+            {
+                set_car_fov_overwrite(manager, true, (std::min)(*car_fov + fov_boost(car, false), (std::max)(*car_fov, FovCeilingDeg)));
+                g_host_fov_on = true;
+            }
+            else if (g_host_fov_on)
+            {
+                if (manager) set_car_fov_overwrite(manager, false, 0);
+                g_host_fov_on = false;
+                fov_reset_state();
+            }
+        }
+
+        // Client: пока сидит, FOV пешехода (настройка PlayerFOV) = как у водителя (CarFOV) + прирост по скорости куклы-машины;
+        // вне машины остаётся PlayerFOV игрока
+        void fov_client(UObject* puppet)
+        {
+            UObject* settings = g_user_settings.get();
+            auto* fov = settings ? property<float>(settings, STR("PlayerFOV")) : nullptr;
+            auto* car_fov = settings ? property<float>(settings, STR("CarFOV")) : nullptr;
+            if (!fov || !car_fov) return;
+            if (g_base_player_fov < 0) g_base_player_fov = *fov;
+            float boost = FovOn ? fov_boost(puppet, true) : 0.f; // выключено: у Client остаётся FOV водителя, без прироста
+            *fov = (std::min)(*car_fov + boost, (std::max)(*car_fov, FovCeilingDeg));
+            static uint64_t last_log = 0;
+            if (now_ms() - last_log > 2000)
+            {
+                last_log = now_ms();
+                Output::send<LogLevel::Verbose>(STR("[Passenger] FOV: скорость {:.0f} км/ч, прирост {:.1f}°, FOV {:.1f}°\n"), g_speed_cms * 0.036f, boost, *fov);
+            }
+        }
+
+        void fov_client_restore()
+        {
+            if (g_base_player_fov < 0) return;
+            UObject* settings = g_user_settings.get();
+            if (auto* fov = settings ? property<float>(settings, STR("PlayerFOV")) : nullptr) *fov = g_base_player_fov;
+            g_base_player_fov = -1;
+            fov_reset_state();
+        }
+    } // namespace
+
     void set_camera_follow(bool on) { g_camera_follow = on; }
+
+    void apply_config(const Net::Config& c)
+    {
+        MaxSeatDistance = c.seat_range_cm;
+        AnimMs = c.seat_walk_ms;
+        FovOn = c.fov_on, LeanOn = c.lean_on;
+        FovStartKmh = c.fov_start, FovFullKmh = c.fov_full, FovBoostDeg = c.fov_boost, FovCeilingDeg = c.fov_cap;
+        FovKickMaxDeg = c.fov_kick, FovKickGain = 0.7f * c.fov_kick / 8.f; // толчок 8° = усиление 0,7: так нарисовано в лаунчере
+        RollMaxDeg = c.lean_max, RollGain = 0.0004f * c.lean_max, RollMinKmh = c.lean_from; // крен 10° = усиление 0,004
+        const float m = c.cam_smooth == "soft" ? 1.6f : c.cam_smooth == "sharp" ? 0.5f : 1.f;
+        SpeedTauSec = 1.5f * m, FastSpeedTauSec = 0.4f * m, OutTauSec = 0.25f * m;
+    }
 
     void tick(bool is_host)
     {
@@ -833,6 +1024,7 @@ namespace PassengerSync
         {
             g_key_pressed = false; // водитель садится штатно
             g_key_driver = false;
+            fov_host();
             return;
         }
         static bool saved_loaded = false;
@@ -855,9 +1047,14 @@ namespace PassengerSync
                 if (g_anim.active) step_anim(character);
                 else follow_car(character);
                 camera_follow(character);
+                fov_client(CarSync::puppet_car());
+                if (LeanOn) camera_roll(character);
+                else camera_roll_restore();
             }
             return;
         }
+        fov_client_restore();
+        camera_roll_restore();
         if (g_anim.active) // идёт выход через дверь: g_seat уже сброшен, но игрок ещё в пути
         {
             if (UObject* character = own_character()) step_anim(character);

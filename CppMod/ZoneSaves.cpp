@@ -290,10 +290,34 @@ namespace ZoneLoad
         Output::send<LogLevel::Verbose>(STR("[ZoneLoad] UserLoadGame(slot={}) → {}\n"), slot, ret ? (*ret ? STR("true") : STR("false")) : STR("?"));
     }
 
+    // Загрузка мира, пока игра ещё стартует (меню не создано), ломает HUD игры и мода. Готово: главное меню простояло MenuSettleMs
+    // или мы уже в игровой карте (повторная загрузка по Ctrl+F11 и смена зоны)
+    bool game_ready()
+    {
+        constexpr uint64_t MenuSettleMs = 3000;
+        static uint64_t menu_seen_ms = 0;
+        if (UObjectGlobals::FindFirstOf(STR("BaseCharacter"))) return true;
+        if (!UObjectGlobals::FindFirstOf(STR("BP_MainMenu_PlayerController_C")))
+        {
+            menu_seen_ms = 0;
+            return false;
+        }
+        if (!menu_seen_ms) menu_seen_ms = now_ms();
+        return now_ms() - menu_seen_ms >= MenuSettleMs;
+    }
+
     void tick()
     {
         // Ждём ответ Host-а про сохранённый инвентарь (не дольше 20 с): иначе зона загрузится с чужим инвентарём и затрёт слот
-        if (!PassengerSaveSync::restore_pending() && g_requested.exchange(false)) load();
+        if (PassengerSaveSync::restore_pending() || !g_requested) return;
+        static bool logged = false;
+        if (!game_ready())
+        {
+            if (!std::exchange(logged, true)) Output::send<LogLevel::Verbose>(STR("[ZoneLoad] игра ещё запускается (меню не готово) — зону Host-а загружу после меню\n"));
+            return;
+        }
+        logged = false;
+        if (g_requested.exchange(false)) load();
     }
 } // namespace ZoneLoad
 
@@ -304,7 +328,7 @@ namespace ZoneLoad
 namespace AutoSave
 {
     constexpr uint64_t PollMs = 500, MinAfterLoadMs = 3000;
-    constexpr int QuietPollsNeeded = 4; // 2 с без спавна
+    int quiet_polls_needed() { return (std::max)(2, static_cast<int>(g_net_config.autosave_quiet_s * 2.f + 0.5f)); } // опрос раз в 500 мс; coop.ini: autosave_quiet_s
     std::atomic<bool> g_map_loaded{false};
     bool g_waiting_quiet = false, g_zone_ready = false, g_error_logged = false;
     int g_quiet_polls = 0;
@@ -327,6 +351,11 @@ namespace AutoSave
         using namespace std::chrono;
         uint64_t now = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
         if (g_net_config.role != Net::Role::Host) return;
+        if (!g_net_config.autosave) // выключено: сохранять и слать зону только по Ctrl+F10
+        {
+            g_map_loaded = false, g_waiting_quiet = false;
+            return;
+        }
         if (g_map_loaded.exchange(false))
         {
             g_map_loaded_ms = now;
@@ -351,7 +380,7 @@ namespace AutoSave
             g_quiet_polls = -1; // лог один раз за цикл спавна
             return;
         }
-        if (++g_quiet_polls < QuietPollsNeeded) return;
+        if (++g_quiet_polls < quiet_polls_needed()) return;
         g_waiting_quiet = false;
         g_zone_ready = true;
         Output::send<LogLevel::Verbose>(STR("[AutoSave] карта готова{}\n"), Net::connected() ? STR(" — сохраняю и отправляю") : STR(", клиента нет — отправлю при подключении"));

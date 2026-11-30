@@ -9,7 +9,10 @@
 #include "Game/ObjectDump.h"
 #include "Game/Cached.h"
 #include "Game/UFunctionCall.h"
+#include "Sync/GestureDefs.h"
+#include "Sync/GestureWheel.h"
 #include "Sync/PassengerSync.h"
+#include "Sync/Presence.h"
 #include "Sync/TrunkSync.h"
 
 #include <charconv>
@@ -436,6 +439,36 @@ namespace Diag
 
         std::string run_query(const std::string& command, const std::string& what, const std::string& arg)
         {
+            if (command == "puppet") // puppet <off|stand|0|1|2>: фальшивый собеседник (Presence::debug_puppet)
+            {
+                int seat = what == "off" ? -2 : what == "stand" ? -1 : std::atoi(what.c_str());
+                Presence::debug_puppet(seat);
+                return std::format("puppet: {}\n", seat);
+            }
+            if (command == "gesture") // gesture <id>: жест фальшивого собеседника (Presence::debug_gesture), id = страница*4 + плитка
+            {
+                bool digits = !what.empty() && what.size() <= 3 && what.find_first_not_of("0123456789") == std::string::npos;
+                int index = digits ? std::atoi(what.c_str()) : -1;
+                if (index < 0 || index >= Coop::GestureMax) return std::format("жест: нужно число 0..{}\n", Coop::GestureMax - 1);
+                if (!GestureDefs::item(index)) return "жест: нет такого id\n";
+                Presence::debug_gesture(static_cast<uint8_t>(index));
+                return std::format("gesture: {}\n", index);
+            }
+            if (command == "wheel" && what == "page") // wheel page <n>: страница колеса для проверки (GestureWheel::debug_page)
+            {
+                bool digits = !arg.empty() && arg.size() <= 2 && arg.find_first_not_of("0123456789") == std::string::npos;
+                int page = digits ? std::atoi(arg.c_str()) : -1;
+                if (page < 0 || page >= GestureDefs::PageCount) return std::format("wheel: страница нужна 0..{}\n", GestureDefs::PageCount - 1);
+                GestureWheel::debug_page(page);
+                return std::format("wheel page: {}\n", page);
+            }
+            if (command == "wheel") // wheel <off|open|0..3>: только файл wheel.txt для проверки рисунка колеса (GestureWheel::debug_wheel)
+            {
+                int what_index = what == "off" ? -2 : what == "open" ? -1 : (what.size() == 1 && what[0] >= '0' && what[0] <= '3') ? what[0] - '0' : -3;
+                if (what_index == -3) return "wheel: нужно off, open или 0..3\n";
+                GestureWheel::debug_wheel(what_index);
+                return std::format("wheel: {}\n", what);
+            }
             auto objects = query_objects(what);
             if (objects.empty()) return "объект не найден\n";
             std::string out = std::format("найдено: {}\n", objects.size());

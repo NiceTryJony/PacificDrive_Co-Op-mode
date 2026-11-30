@@ -5,11 +5,14 @@
 #include "ModGlobals.h"
 #include "ZoneSaves.h"
 #include "Game/Cached.h"
+#include "Sync/CarSync.h"
 #include "Sync/HudFeed.h"
 #include "Sync/JoinStage.h"
 #include "Sync/PartsSync.h"
 #include "Sync/PassengerSaveSync.h"
 #include "Sync/PassengerSync.h"
+#include "Sync/Presence.h"
+#include "Sync/GestureWheel.h"
 
 #include <chrono>
 #include <format>
@@ -42,10 +45,16 @@ namespace LiveConfig
         g_net_config.client_parts = c.client_parts;
         g_net_config.hand_scale = c.hand_scale;
         g_net_config.hand_fx = c.hand_fx; // Presence::tick сам пересоберёт предмет у куклы
+        Presence::set_driver_seat(c.driver_x, c.driver_y, c.driver_z, c.driver_yaw, c.driver_roll); // кукла водителя пересядет сама
+        g_net_config.gesture_key = c.gesture_key;
+        GestureWheel::set_key(c.gesture_key); // колесо жестов: новая клавиша действует сразу
         PassengerSync::set_restrict_interactions(c.restrict_interactions);
         PassengerSync::set_camera_follow(c.camera_follow);
         PassengerSync::set_exit_side_cm(c.exit_side_cm);
         PartsSync::set_client_parts(c.client_parts);
+        g_net_config.autosave = c.autosave, g_net_config.autosave_quiet_s = c.autosave_quiet_s;
+        PassengerSync::apply_config(c);
+        CarSync::apply_config(c);
         Output::send<LogLevel::Verbose>(STR("[Config] live settings applied: doors-only={} camera-follows={} exit={} cm passenger-parts={} overlay={}\n"), c.restrict_interactions, c.camera_follow, c.exit_side_cm,
                                         c.client_parts, c.status_overlay);
     }

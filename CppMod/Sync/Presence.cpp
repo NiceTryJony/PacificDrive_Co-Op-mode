@@ -7,6 +7,7 @@
 #include "Game/Items.h"
 #include "Game/UFunctionCall.h"
 #include "Networking/Net.h"
+#include "Sync/GestureDefs.h"
 #include "Sync/PassengerSync.h"
 
 #include <atomic>
@@ -74,10 +75,24 @@ namespace Presence
         // Пассажир сзади: поза из пака мода (PDCoop_P.pak). Крепление к TempSocket_Seat (точка водителя, оси машины);
         // числа подобраны на манекене в игре 2026-11-28 (docs/recon/tests/2026-11.md «поза пассажира»), меш −92 по Z уже учтён
         constexpr const char* PassengerAnimPath = "/Game/PDCoop/Anims/PD_Passenger_Sit.PD_Passenger_Sit";
+        constexpr const char* DriverAnimPath = "/Game/PDCoop/Anims/PD_Driving.PD_Driving";
         constexpr Vec SeatRel{-57.5f, 0, -41.1f}; // левое место
         constexpr Rot SeatRot{0, -90, -20};       // лицом вперёд, откинут на спинку
+        Vec g_driver_rel{0, 0, -41.1f};           // место водителя: driver_x/y/z из coop.ini (set_driver_seat)
+        Rot g_driver_rot{0, -90, 0};              // driver_yaw/driver_roll из coop.ini, pitch всегда 0
         int g_seat_shown = -1;                    // на каком месте кукла сидит сейчас; -1 — ходит
-        bool g_mod_assets_scanned = false, g_sit_error_logged = false, g_no_passenger_anim = false; // промах позы — до смены карты
+        // Посадка заднего пассажира: сначала кукла идёт по потоку поз собеседника (его путь от двери к сиденью, PassengerSync::AnimMs = 900 мс), потом садится.
+        // PD_Entering_Car/Exiting_Car не берём: ролик Mixamo начинается стоя и без смещения — на сиденье тело торчит сквозь крышу (тест 2026-11-29)
+        constexpr uint64_t ApproachMs = 1100;
+        uint64_t g_approach_until_ms = 0;         // до этого момента кукла идёт к месту, не садясь
+        // Жест собеседника (on_gesture): короткий клип без цикла; до g_gesture_until_ms update_animation не трогает ходьбу/стойку
+        uint64_t g_gesture_until_ms = 0;          // 0 — жеста нет
+        void end_gesture();                       // ниже: снимает жест, ходьба/стойка вернётся из update_animation
+        bool g_in_car_prev = false, g_just_spawned = false; // флаг «в машине» в прошлой позе; кукла создана в этом кадре — идти к месту нечего
+        uint64_t g_debug_t0 = 0;
+        int g_debug_seat = -2;                    // отладка (coop/query.txt: puppet ...): -2 выключено, -1 стоит, 0/1/2 сидит на месте
+        bool g_mod_assets_scanned = false, g_sit_error_logged = false; // промах позы — до смены карты
+        bool g_no_passenger_anim = false, g_no_driver_anim = false;    // промах конкретной позы — до смены карты, другая не затрагивается
         RC::Unreal::Cached::First g_car{STR("BP_PlayerCarNew_C")};
         // Предмет в руке: свой путь меша шлём при изменении (g_hand_sent — что ушло, "\x01" — ещё не слали), чужой показываем у куклы
         std::string g_hand_sent = "\x01", g_hand_wanted;
@@ -210,6 +225,11 @@ namespace Presence
             float instant = std::sqrt(dx * dx + dy * dy) / delta_seconds; // только по горизонтали
             g_speed += (instant - g_speed) * (1 - std::exp(-delta_seconds * SpeedSmoothRate));
 
+            if (g_gesture_until_ms) // жест играет: ходьбу не трогаем; кончился или друг пошёл — возвращаем ходьбу/стойку
+            {
+                if (now_ms() < g_gesture_until_ms && g_speed <= IdleToWalk) return;
+                end_gesture();
+            }
             int state = g_anim_state < 0 ? Idle : g_anim_state;
             if (state == Idle && g_speed > IdleToWalk) state = Walk;
             else if (state == Walk && g_speed < WalkToIdle) state = Idle;
@@ -665,15 +685,15 @@ namespace Presence
             fn.call();
         }
 
-        UObject* passenger_anim()
+        UObject* pose_anim(const char* path)
         {
-            if (auto* anim = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, Items::wide(PassengerAnimPath))) return anim;
+            if (auto* anim = UObjectGlobals::StaticFindObject<UObject*>(nullptr, nullptr, Items::wide(path))) return anim;
             if (!g_mod_assets_scanned)
             {
                 g_mod_assets_scanned = true;
                 scan_mod_assets();
             }
-            return Items::find_or_load(PassengerAnimPath);
+            return Items::find_or_load(path);
         }
 
         void set_post_process(bool disabled)
@@ -686,20 +706,81 @@ namespace Presence
             }
         }
 
-        // Посадить куклу на заднее место seat (0 — левое, 1 — правое). false — нет машины/точки/позы (пак мода не установлен)
+        void end_gesture()
+        {
+            g_gesture_until_ms = 0;
+            set_post_process(false); // пересоздаёт аниматор; g_anim_state = -1 — update_animation включит стойку или ходьбу заново
+            g_anim_state = -1;
+        }
+
+        // Жест: клип без цикла. Длину берём у самого клипа (GetPlayLength); не вышло — запас 3 с
+        void start_gesture(int index)
+        {
+            const GestureDefs::Item* item = GestureDefs::item(index);
+            if (!item)
+            {
+                static bool logged = false; // без лога на каждый жест: нет записи в таблице — один раз
+                if (!logged)
+                {
+                    logged = true;
+                    Output::send<LogLevel::Verbose>(STR("[Presence] жест {} нет в GestureDefs — пропущен\n"), index);
+                }
+                return;
+            }
+            UObject* anim = pose_anim(item->clip);
+            if (!anim)
+            {
+                Output::send<LogLevel::Warning>(STR("[Presence] жест {} нельзя: нет клипа в паке\n"), index);
+                return;
+            }
+            uint64_t length_ms = 3000; // shortcut: длина из GetPlayLength, если функции нет — фиксированные 3 с; подогнать по клипам
+            UFunctionCall len_fn(anim, STR("GetPlayLength"));
+            auto* p_len = len_fn ? len_fn.param<float>(STR("ReturnValue")) : nullptr;
+            if (p_len)
+            {
+                len_fn.call();
+                if (*p_len > 0) length_ms = static_cast<uint64_t>(*p_len * 1000.f);
+            }
+            // IK ALS выворачивает колени у чужих клипов: сначала выключить (пересоздаёт аниматор), потом включать клип
+            set_post_process(true);
+            UFunctionCall play_fn(g_component, STR("PlayAnimation"));
+            auto* p_anim = play_fn ? play_fn.param<UObject*>(STR("NewAnimToPlay")) : nullptr;
+            auto* p_loop = play_fn ? play_fn.param<bool>(STR("bLooping")) : nullptr;
+            if (!p_anim || !p_loop)
+            {
+                set_post_process(false); // клип не включить — вернуть IK, иначе кукла останется без него
+                g_anim_state = -1;
+                return;
+            }
+            *p_anim = anim;
+            *p_loop = false;
+            play_fn.call();
+            g_play_rate = 1;
+            g_gesture_until_ms = now_ms() + length_ms;
+        }
+
+        // Посадить куклу на место seat: 0 — заднее левое, 1 — заднее правое, Coop::SeatDriver — водитель. false — нет машины/точки/позы (пак мода не установлен)
         bool sit_marionette(int seat)
         {
             if (g_seat_shown == seat) return true;
-            if (g_no_passenger_anim) return false; // пака нет — не искать каждый кадр
+            if (g_gesture_until_ms) end_gesture(); // посадка прерывает жест
+            bool driver = seat == Coop::SeatDriver;
+            if (driver ? g_no_driver_anim : g_no_passenger_anim) return false; // пака нет — не искать каждый кадр
             UObject* car = g_car.get();
             auto** socket = car ? property<UObject*>(car, STR("TempSocket_Seat")) : nullptr;
-            UObject* anim = socket && *socket ? passenger_anim() : nullptr;
+            UObject* anim = socket && *socket ? pose_anim(driver ? DriverAnimPath : PassengerAnimPath) : nullptr;
             if (!anim)
             {
-                if (!g_sit_error_logged)
-                    Output::send<LogLevel::Warning>(STR("[Presence] посадить куклу нельзя: {} — прячем\n"), !car ? STR("нет машины") : !socket || !*socket ? STR("нет TempSocket_Seat") : STR("нет позы PD_Passenger_Sit (PDCoop_P.pak)"));
-                g_sit_error_logged = true;
-                g_no_passenger_anim = car && socket && *socket;
+                if (car && socket && *socket) // поза в паке не нашлась: молча прятать не будем, но не логируем каждый кадр
+                {
+                    Output::send<LogLevel::Warning>(STR("[Presence] посадить куклу нельзя: нет позы {} (PDCoop_P.pak) — прячем\n"), driver ? STR("PD_Driving") : STR("PD_Passenger_Sit"));
+                    (driver ? g_no_driver_anim : g_no_passenger_anim) = true;
+                }
+                else if (!g_sit_error_logged)
+                {
+                    Output::send<LogLevel::Warning>(STR("[Presence] посадить куклу нельзя: {} — прячем\n"), !car ? STR("нет машины") : STR("нет TempSocket_Seat"));
+                    g_sit_error_logged = true;
+                }
                 return false;
             }
             // ALS IK_AnimBP тянет стопы к ik_foot_* — у наших анимаций они не движутся, колени выворачивает (тест 2026-11-28).
@@ -726,18 +807,20 @@ namespace Presence
             attach.call();
             // Правое место — зеркально через ось машины: точка водителя слева (y<0 в осях Chassis), как в PassengerSync::sit.
             // shortcut: правое не проверено на глаз; если сядет криво — своё смещение, как seat_right_* в coop.ini
-            float y = SeatRel.Y;
+            // Водитель — своя точка из coop.ini (driver_*), не зеркалится
+            Vec pos = driver ? g_driver_rel : SeatRel;
+            Rot rot = driver ? g_driver_rot : SeatRot;
             if (seat == 1)
-                if (auto* srel = property<Vec>(*socket, STR("RelativeLocation"))) y = -2 * srel->Y;
+                if (auto* srel = property<Vec>(*socket, STR("RelativeLocation"))) pos.Y = -2 * srel->Y;
             // FRotator::Quaternion() UE4 при Pitch = 0 (половинные углы)
             static_assert(SeatRot.Pitch == 0);
             constexpr float H = 3.14159265f / 360.f;
-            float cy = std::cos(SeatRot.Yaw * H), sy = std::sin(SeatRot.Yaw * H), cr = std::cos(SeatRot.Roll * H), sr = std::sin(SeatRot.Roll * H);
-            *p_tf = {{-sr * cy, -sr * sy, cr * sy, cr * cy}, {SeatRel.X, y, SeatRel.Z, 0}, {1, 1, 1, 0}};
+            float cy = std::cos(rot.Yaw * H), sy = std::sin(rot.Yaw * H), cr = std::cos(rot.Roll * H), sr = std::sin(rot.Roll * H);
+            *p_tf = {{-sr * cy, -sr * sy, cr * sy, cr * cy}, {pos.X, pos.Y, pos.Z, 0}, {1, 1, 1, 0}};
             *p_tp = true;
             rel.call();
             g_seat_shown = seat;
-            Output::send<LogLevel::Verbose>(STR("[Presence] кукла села: {} место\n"), seat == 0 ? STR("заднее левое") : STR("заднее правое"));
+            Output::send<LogLevel::Verbose>(STR("[Presence] кукла села: {} место\n"), driver ? STR("водитель") : seat == 0 ? STR("заднее левое") : STR("заднее правое"));
             return true;
         }
 
@@ -765,6 +848,8 @@ namespace Presence
             if (fn) fn.call();
             g_marionette = g_component = nullptr;
             g_seat_shown = -1;
+            g_approach_until_ms = 0;
+            g_gesture_until_ms = 0;
             destroy_hand();
             g_hand_dirty = true; // новая кукла — предмет создадим заново
         }
@@ -797,8 +882,28 @@ namespace Presence
         g_hand_dirty = true;
     }
 
+    void on_gesture(uint8_t index)
+    {
+        if (index >= Coop::GestureMax) return;
+        // Кукла не в машине и не идёт к месту — иначе жест тихо пропускаем
+        if (!g_marionette || !g_component || g_seat_shown >= 0 || now_ms() < g_approach_until_ms) return;
+        if (g_speed > IdleToWalk) return; // идёт — жест оборвался бы на первом кадре (update_animation)
+        start_gesture(index);
+    }
+
+    void debug_gesture(uint8_t index) { on_gesture(index); }
+    bool debug_active() { return g_debug_seat != -2; }
+
     void on_map_loaded() { g_map_loaded = true; }
 
+    void set_driver_seat(float x, float y, float z, float yaw, float roll)
+    {
+        g_driver_rel = {x, y, z};
+        g_driver_rot = {0, yaw, roll}; // pitch 0, как у заднего места
+        if (g_seat_shown == Coop::SeatDriver) g_seat_shown = -1; // coop.ini поменяли на ходу: следующий кадр посадит куклу заново
+    }
+
+    void debug_puppet(int seat) { g_debug_seat = seat, g_debug_t0 = now_ms(); }
     void set_seated(bool seated) { g_seated = seated; }
     bool seated() { return g_seated; }
     const Coop::PoseBody* mate() { return g_have_target && Net::connected() && now_ms() - g_target_ms <= StaleMs ? &g_target : nullptr; }
@@ -809,7 +914,9 @@ namespace Presence
         {
             g_marionette = g_component = g_hand = g_own_item = g_own_base = nullptr; // акторы уничтожены вместе со старым миром
             g_seat_shown = -1;
-            g_no_passenger_anim = g_sit_error_logged = false;
+            g_approach_until_ms = 0;
+            g_gesture_until_ms = 0;
+            g_no_passenger_anim = g_no_driver_anim = g_sit_error_logged = false;
             g_parts.clear();
             g_parts_weak.clear();
             g_part_comps.clear();
@@ -829,9 +936,14 @@ namespace Presence
             g_hand_fx = hand_fx; // coop.ini поменяли на ходу — пересобрать предмет у куклы с частями или без
             g_hand_dirty = true;
         }
-        if (Cached::drop_if_dead(g_marionette, g_marionette_weak)) g_component = nullptr; // компонент принадлежит актёру
+        if (Cached::drop_if_dead(g_marionette, g_marionette_weak)) // компонент принадлежит актёру
+        {
+            g_component = nullptr;
+            g_gesture_until_ms = 0;
+        }
         if (Cached::drop_if_dead(g_hand, g_hand_weak)) g_hand_dirty = true;
-        if (!Net::connected())
+        bool debug = g_debug_seat != -2;
+        if (!Net::connected() && !debug)
         {
             g_hand_sent = "\x01"; // после переподключения шлём руку заново
             g_use_sent = -1;
@@ -841,7 +953,29 @@ namespace Presence
         if (!character) return; // меню, загрузка
 
         uint64_t now = now_ms();
-        if (now - g_last_send_ms >= Net::adaptive_interval_ms(Coop::PoseIntervalMs))
+        if (debug) // фальшивый собеседник: стоит рядом с нами или сидит на выбранном месте — настоящий код куклы без сети
+        {
+            UFunctionCall get_loc(character, STR("K2_GetActorLocation"));
+            auto* loc = get_loc ? get_loc.param<Vec>(STR("ReturnValue")) : nullptr;
+            if (!loc) return;
+            get_loc.call();
+            Vec at{loc->X, loc->Y + 200, loc->Z};
+            if (g_debug_seat >= 0) // имитация пути друга: от точки «стоит» к сиденью за 0,9 с (как PassengerSync), место — точка водителя
+            {
+                auto** socket = g_car.get() ? property<UObject*>(g_car.get(), STR("TempSocket_Seat")) : nullptr;
+                UFunctionCall sock_loc(socket ? *socket : nullptr, STR("K2_GetComponentLocation"));
+                auto* sock = sock_loc ? sock_loc.param<Vec>(STR("ReturnValue")) : nullptr;
+                if (sock)
+                {
+                    sock_loc.call();
+                    float k = (std::min)(1.f, static_cast<float>(now - g_debug_t0) / 900.f);
+                    at = {at.X + (sock->X - at.X) * k, at.Y + (sock->Y - at.Y) * k, at.Z};
+                }
+            }
+            on_pose({at.X, at.Y, at.Z, 0, static_cast<uint8_t>(g_debug_seat >= 0 ? Coop::PoseInCar : 0)});
+            now = now_ms(); // on_pose поставил g_target_ms позже старого now: без этого now - g_target_ms (беззнаковое) уходит в минус
+        }
+        else if (now - g_last_send_ms >= Net::adaptive_interval_ms(Coop::PoseIntervalMs))
         {
             g_last_send_ms = now;
             send_own_pose(character);
@@ -905,13 +1039,19 @@ namespace Presence
             g_yaw = g_target.Yaw;
             g_hidden = false;
             g_seat_shown = -1;
+            g_just_spawned = true;
         }
-        // Место собеседника в машине: Host сам сажал пассажира (PassengerSync), у Client собеседник — водитель (позы водителя пока нет)
+        // Место собеседника в машине: Host сам сажал пассажира (PassengerSync), у Client собеседник — водитель (поза PD_Driving из пака; пака нет — куклу прячем, как раньше)
         bool in_car = (g_target.Flags & Coop::PoseInCar) != 0;
-        int seat = !in_car ? -1 : is_host ? PassengerSync::host_passenger_seat() : Coop::SeatDriver;
-        bool sitting = (seat == 0 || seat == 1) && sit_marionette(seat);
+        int seat = !in_car ? -1 : debug ? g_debug_seat : is_host ? PassengerSync::host_passenger_seat() : Coop::SeatDriver;
+        // Сел собеседник сзади — кукла сперва идёт к месту по его потоку поз (водитель и первое появление — сразу садится)
+        if (in_car && !g_in_car_prev && g_seat_shown < 0 && seat != Coop::SeatDriver && !g_just_spawned) g_approach_until_ms = now + ApproachMs;
+        g_in_car_prev = in_car;
+        g_just_spawned = false;
+        bool approaching = in_car && now < g_approach_until_ms;
+        bool sitting = !approaching && (seat == 0 || seat == 1 || seat == Coop::SeatDriver) && sit_marionette(seat);
         if (!sitting) stand_marionette();
-        set_hidden(in_car && !sitting);
+        set_hidden(in_car && !sitting && !approaching);
 
         if (sitting) g_pos = g_prev_pos = target; // кукла прикреплена к машине; после выхода догонять отсюда
         else

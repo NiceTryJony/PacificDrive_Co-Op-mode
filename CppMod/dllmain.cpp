@@ -26,6 +26,7 @@
 #include "Sync/PartsSync.h"
 #include "Sync/TrunkSync.h"
 #include "Sync/Diag.h"
+#include "Sync/GestureWheel.h"
 #include "Sync/ZoneTrace.h"
 #include "Sync/QuirkSync.h"
 #include "Sync/AnchorSync.h"
@@ -74,7 +75,7 @@ public:
     PacificDriveCoop() : CppUserModBase()
     {
         ModName = STR("PacificDriveCoop");
-        ModVersion = STR("0.19.1");
+        ModVersion = STR("0.19.4");
         for (auto c : ModVersion) g_version += static_cast<char>(c); // версия — ASCII
         ModDescription = STR("2-player LAN coop: driver + passenger");
         ModAuthors = STR("sanokoo");
@@ -96,6 +97,7 @@ public:
 
     ~PacificDriveCoop() override
     {
+        GestureWheel::on_map_loaded(); // выгрузка мода: камера не должна остаться замороженной
         if (m_tick_id) Hook::UnregisterCallback(m_tick_id);
         if (m_load_map_id) Hook::UnregisterCallback(m_load_map_id);
         if (m_load_map_pre_id) Hook::UnregisterCallback(m_load_map_pre_id);
@@ -153,6 +155,7 @@ public:
         g_net_events.on_weather = WeatherSync::on_weather;
         g_net_events.on_gate = GateSync::on_gate;
         g_net_events.on_hand = Presence::on_hand;
+        g_net_events.on_gesture = Presence::on_gesture;
         g_net_events.on_radio = RadioSync::on_radio;
         g_net_events.on_world_item = WorldItemSync::on_world_item;
         g_net_events.on_zone_save = [](std::vector<uint8_t>&& file) {
@@ -174,10 +177,14 @@ public:
         g_net_config = Net::load_config(ZoneSave::CoopDir.parent_path() / "coop.ini");
         PassengerSync::set_seat_offsets(g_net_config.seat_x, g_net_config.seat_y, g_net_config.seat_z, g_net_config.seat_right_x, g_net_config.seat_right_y,
                                         g_net_config.seat_right_z);
+        Presence::set_driver_seat(g_net_config.driver_x, g_net_config.driver_y, g_net_config.driver_z, g_net_config.driver_yaw, g_net_config.driver_roll);
+        GestureWheel::set_key(g_net_config.gesture_key);
         PassengerSync::set_restrict_interactions(g_net_config.restrict_interactions);
         PassengerSync::set_camera_follow(g_net_config.camera_follow);
         PassengerSync::set_exit_side_cm(g_net_config.exit_side_cm);
         PartsSync::set_client_parts(g_net_config.client_parts);
+        PassengerSync::apply_config(g_net_config);
+        CarSync::apply_config(g_net_config);
         WorldSync::install(g_net_config.world_sync);
         UpgradeSync::install();
         GarageUpgradeSync::install();
@@ -217,6 +224,7 @@ public:
                     step(14, L"AnchorSync", [&] { AnchorSync::tick(host); });
                     step(15, L"ZoneTrace", [&] { ZoneTrace::tick(); });
                     step(31, L"LiveConfig", [&] { LiveConfig::tick(); });
+                    step(34, L"GestureWheel", [&] { GestureWheel::tick(delta_seconds); }); // id 34 — вне замера [Perf] (PerfCount 18)
                     step(16, L"HudFeed", [&] { HudFeed::tick(ZoneSave::CoopDir / "hud.txt", host); }); // id < PerfCount — в замере [Perf]
                     step(33, L"RadioSync", [&] { RadioSync::tick(host); });
                     step(18, L"WeatherSync", [&] { WeatherSync::tick(host); });
@@ -259,6 +267,7 @@ public:
                     UFunctionCall::clear_cache();
                     Overlay::on_map_loaded();
                     Presence::on_map_loaded();
+                    GestureWheel::on_map_loaded();
                     CarSync::on_map_loaded();
                     PassengerSync::on_map_loaded();
                     LootSync::on_map_loaded();

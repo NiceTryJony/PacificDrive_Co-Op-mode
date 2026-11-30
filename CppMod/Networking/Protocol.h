@@ -12,7 +12,7 @@ namespace Coop
 {
     constexpr uint16_t DefaultPort = 47777;
     // Версия протокола уходит в ENet connect(data): Host отклоняет несовпавшую. Менять при любом изменении формата пакетов
-    constexpr uint32_t ProtocolVersion = 10; // 10: GarageUpgrades; 9: UpgradeNodes; 8: WorldHello; 7: WorldState (реестр зоны)
+    constexpr uint32_t ProtocolVersion = 11; // 11: GestureEvent; 10: GarageUpgrades; 9: UpgradeNodes; 8: WorldHello; 7: WorldState (реестр зоны)
     // Классы приоритета = каналы ENet (у каждого свой порядок доставки: застрявший пакет не держит остальные)
     enum Priority : uint8_t
     {
@@ -80,6 +80,7 @@ namespace Coop
         WorldHello = 58,  // Client→Host: карта зоны у меня загружена, пришли состояние всех объектов реестра заново (без тела; ARCH_PLAN З6.2)
         UpgradeNodes = 59, // Host→Client: текст «имя узла графа исследований:флаги\n» (1 — открыт, 2 — куплен); Client доводит свои узлы до тех же (UpgradeSync)
         GarageUpgrades = 60, // Host→Client: текст «актёр станции|эффект UP_Garage_*;…\n» — установленные улучшения станций гаража (GarageUpgradeSync)
+        GestureEvent = 61, // оба: игрок сделал жест (GestureBody) — сыграть на кукле
         DriveAction = 48,  // Client→Host: действие Client-водителя в салоне (DriveActionBody) — гудок, дворники, свет, зажигание, коробка, способность; Host вызывает у себя
     };
 
@@ -306,6 +307,14 @@ namespace Coop
         uint8_t Open;
     };
     constexpr int32_t GarageDoorMatchCm = 100; // дверь Client — ближайшая к присланной не дальше этого
+
+    // Index — id жеста = страница*4 + плитка, таблица GestureDefs
+    struct GestureBody
+    {
+        uint8_t Index;
+    };
+    // Верхняя граница id на проводе; id, которого нет в таблице получателя, он игнорирует (совместимость версий)
+    constexpr uint8_t GestureMax = 32;
 
     // Предмет мира опознаётся по типу и позиции при первом появлении: имена объектов у Host и Client разные
     // (Client грузит сейв — RECON.md), а позиции совпадают до сантиметров

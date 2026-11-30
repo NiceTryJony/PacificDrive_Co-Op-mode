@@ -4,8 +4,11 @@
 
 #include <atomic>
 
+namespace Net { struct Config; }
+
 namespace PassengerSync
 {
+    void apply_config(const Net::Config& c); // coop.ini: дальность и скорость посадки, камера (FOV, толчок, крен); при старте и на ходу
     extern std::atomic<bool> g_key_pressed; // Client: Ctrl+E — сесть/выйти (поток клавиш UE4SS → игровой поток)
     extern std::atomic<bool> g_key_driver;  // Client: Ctrl+Q — сесть за руль (место 2), если client_drive=1; выход — Ctrl+E
     bool driving();                         // Client: сидим на месте водителя

@@ -42,9 +42,9 @@ namespace CarSync
             Coop::CarStateBody State;
         };
 
-        constexpr uint64_t InterpDelayMs = 100;     // показываем прошлое на 100 мс: всегда есть два снимка для интерполяции
+        uint64_t InterpDelayMs = 100;               // показываем прошлое на 100 мс: всегда есть два снимка для интерполяции (coop.ini: car_interp_ms)
         constexpr uint64_t MaxExtrapolateMs = 250;  // пакеты пропали — едем по скорости не дольше этого
-        constexpr uint64_t StaleMs = 5000;          // Host молчит — возвращаем машине физику
+        uint64_t StaleMs = 5000;                    // Host молчит — возвращаем машине физику (coop.ini: car_stale_s)
         constexpr size_t MaxSnapshots = 32;
 
         std::atomic<bool> g_map_loaded{false};
@@ -313,6 +313,20 @@ namespace CarSync
     {
         if (!g_kinematic) return false;
         out = g_applied;
+        return true;
+    }
+
+    void apply_config(const Net::Config& c)
+    {
+        InterpDelayMs = static_cast<uint64_t>(c.car_interp_ms);
+        StaleMs = static_cast<uint64_t>(c.car_stale_s * 1000.f);
+    }
+
+    bool puppet_speed_cms(float& out)
+    {
+        if (!g_kinematic || g_snapshots.empty()) return false;
+        const auto& s = g_snapshots.back().State; // скорость, которую прислал Host (30 Гц): гладкая, в отличие от разности позиций куклы
+        out = std::sqrt(s.VX * s.VX + s.VY * s.VY + s.VZ * s.VZ);
         return true;
     }
 

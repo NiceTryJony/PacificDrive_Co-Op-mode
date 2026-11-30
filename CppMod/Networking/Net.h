@@ -28,6 +28,9 @@ namespace Net
         float seat_x = -95, seat_y = 0, seat_z = 40;
         // То же для правого заднего места: отсчёт от точки водителя, отражённой через ось машины (y → −y)
         float seat_right_x = -95, seat_right_y = 0, seat_right_z = 40;
+        // Место водителя для куклы Host у Client (поза PD_Driving): от TempSocket_Seat, см; yaw/roll — градусы, не зеркалится
+        float driver_x = 0, driver_y = 0, driver_z = -41.1f;
+        float driver_yaw = -90, driver_roll = 0;
         // Пока пассажир сидит, подсвечиваются (нажимаются) только двери и карта; 0 — отключить, если что-то нужное оказалось недоступным
         bool restrict_interactions = true;
         bool camera_follow = true; // камера сидящего пассажира поворачивается вместе с машиной
@@ -44,6 +47,8 @@ namespace Net
         bool heap_test = false;
         // Client, сидя в машине, шлёт Host-у свой газ и руль (DriveInput) — Host ведёт машину по ним. По умолчанию выключено (coop.ini: client_drive=1)
         bool client_drive = false;
+        // Клавиша колеса жестов: A–Z, 0–9, F1–F12; неверная — J (coop.ini: gesture_key), подхватывается на ходу
+        std::string gesture_key = "J";
         // Реестр объектов зоны (WorldSync, ARCH_PLAN В5): генераторы через общий пакет WorldState; 0 — старая логика AnchorSync (coop.ini: world_sync)
         bool world_sync = true;
         // Предмет в руке собеседника: показывать его работу (насадки, пламя, плазма, вращение), а не только корпус (coop.ini: hand_fx=0 — только модель)
@@ -56,6 +61,20 @@ namespace Net
         // (net_replay=<файл в coop/rec>) — проверка без второго ПК, docs/design/ARCH_PLAN.md А1/А3. Читаются только при запуске игры
         bool net_record = false;
         std::string net_replay;
+        // Камера (лаунчер: вкладка Camera): FOV растёт со скоростью, «толчок» на разгоне, крен пассажира в поворотах.
+        // Все значения — целые градусы/км/ч; усиления толчка и крена выводятся в PassengerSync из максимумов. Подхватываются на ходу
+        bool fov_on = false; // по умолчанию выкл: эффекты камеры включает сам игрок во вкладке Camera
+        float fov_start = 10, fov_full = 100, fov_boost = 15, fov_cap = 145, fov_kick = 8; // км/ч, км/ч, градусы, градусы, градусы
+        std::string cam_smooth = "bal"; // soft | bal | sharp — во сколько раз растянуты времена сглаживания (1.6 / 1 / 0.5)
+        bool lean_on = false;
+        float lean_max = 10, lean_from = 10; // градусы, км/ч
+        // Посадка пассажира: с какого расстояния от машины можно сесть (см) и сколько идёт к сиденью (мс)
+        float seat_range_cm = 600, seat_walk_ms = 900;
+        // Машина Host у Client: показываем прошлое на столько мс (интерполяция) и через сколько секунд молчания Host возвращаем ей физику
+        float car_interp_ms = 100, car_stale_s = 5;
+        // Автосохранение зоны Host: после загрузки карты и затихания спавна (autosave_quiet_s секунд без спавна) сохранить и отправить Client
+        bool autosave = true;
+        float autosave_quiet_s = 2;
         std::filesystem::path rec_dir; // coop/rec рядом с coop.ini
     };
 
@@ -85,6 +104,7 @@ namespace Net
         std::function<void(const std::string&, const std::string&)> on_weather; // Client: погода Host-а — тег "wev" + путь класса WEV_* / "lvl" + уровни
         std::function<void(const std::string&, const std::string&)> on_gate; // Client: раскрытые отрезки маршрута у Host (тег "legs")
         std::function<void(const std::string&, const std::string&)> on_hand; // оба: предмет в руке собеседника (тег "hand", путь меша)
+        std::function<void(uint8_t)> on_gesture; // оба: собеседник сделал жест (индекс Coop::GestureBody, < GestureMax)
         std::function<void(Coop::PacketId, const Coop::AnchorBody&)> on_anchor; // AnchorTaken — якорь взял собеседник, PortalActive — активировал портал
         std::function<void(const std::string&, const std::string&)> on_census; // оба: срез зоны собеседника (карта, «Класс=число …»)
         std::function<void(const std::string&, const std::string&)> on_hazard; // Client: аномалия Host-а от якоря (позиция и поворот текстом, путь класса)
@@ -131,4 +151,5 @@ namespace Net
     // reliable; CarPart — Host → Client, CarPartRequest — Client → Host; false — не влезло в пакет
     bool send_part(const std::string& tag, const std::string& path, Coop::PacketId id = Coop::CarPart);
     bool send_trunk(Coop::PacketId id, uint16_t count, const std::string& path, const std::vector<Coop::TrunkValue>& values = {}); // reliable; false — не влезло в пакет
+    bool send_gesture(uint8_t index); // reliable, оба; false — индекс вне GestureMax
 } // namespace Net

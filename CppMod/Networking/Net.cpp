@@ -337,6 +337,9 @@ namespace Net
             case Coop::HandItem:
                 if (std::string tag, path; events.on_hand && Coop::parse_part(data, size, tag, path)) events.on_hand(tag, path);
                 break;
+            case Coop::GestureEvent:
+                if (auto* gesture = Coop::body_of<Coop::GestureBody>(data, size); gesture && gesture->Index < Coop::GestureMax && events.on_gesture) events.on_gesture(gesture->Index);
+                break;
             case Coop::GateState:
                 if (std::string tag, path; events.on_gate && Coop::parse_part(data, size, tag, path)) events.on_gate(tag, path);
                 break;
@@ -596,6 +599,11 @@ namespace Net
             else if (key == "seat_right_x") config.seat_right_x = static_cast<float>(std::atof(value.c_str()));
             else if (key == "seat_right_y") config.seat_right_y = static_cast<float>(std::atof(value.c_str()));
             else if (key == "seat_right_z") config.seat_right_z = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "driver_x") config.driver_x = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "driver_y") config.driver_y = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "driver_z") config.driver_z = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "driver_yaw") config.driver_yaw = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "driver_roll") config.driver_roll = static_cast<float>(std::atof(value.c_str()));
             else if (key == "restrict_interactions") config.restrict_interactions = value != "0";
             else if (key == "camera_follow") config.camera_follow = value != "0";
             else if (key == "exit_side_cm") config.exit_side_cm = static_cast<float>(std::atof(value.c_str()));
@@ -603,7 +611,24 @@ namespace Net
             else if (key == "client_parts") config.client_parts = value != "0";
             else if (key == "heap_test") config.heap_test = value != "0";
             else if (key == "client_drive") config.client_drive = value != "0";
+            else if (key == "gesture_key") config.gesture_key = value;
             else if (key == "world_sync") config.world_sync = value != "0";
+            else if (key == "fov_on") config.fov_on = value != "0";
+            else if (key == "fov_start") config.fov_start = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "fov_full") config.fov_full = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "fov_boost") config.fov_boost = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "fov_cap") config.fov_cap = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "fov_kick") config.fov_kick = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "cam_smooth") config.cam_smooth = value;
+            else if (key == "lean_on") config.lean_on = value != "0";
+            else if (key == "lean_max") config.lean_max = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "lean_from") config.lean_from = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "seat_range_cm") config.seat_range_cm = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "seat_walk_ms") config.seat_walk_ms = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "car_interp_ms") config.car_interp_ms = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "car_stale_s") config.car_stale_s = static_cast<float>(std::atof(value.c_str()));
+            else if (key == "autosave") config.autosave = value != "0";
+            else if (key == "autosave_quiet_s") config.autosave_quiet_s = static_cast<float>(std::atof(value.c_str()));
             else if (key == "hand_fx") config.hand_fx = value != "0";
             else if (key == "hand_scale") config.hand_scale = std::clamp(static_cast<float>(std::atof(value.c_str())), 0.1f, 2.0f);
             else if (key == "drive_probe_throttle") config.drive_probe_throttle = static_cast<float>(std::atof(value.c_str()));
@@ -622,7 +647,17 @@ namespace Net
         };
         fix(config.seat_x, def.seat_x, -1000, 1000), fix(config.seat_y, def.seat_y, -1000, 1000), fix(config.seat_z, def.seat_z, -1000, 1000);
         fix(config.seat_right_x, def.seat_right_x, -1000, 1000), fix(config.seat_right_y, def.seat_right_y, -1000, 1000), fix(config.seat_right_z, def.seat_right_z, -1000, 1000);
+        fix(config.driver_x, def.driver_x, -1000, 1000), fix(config.driver_y, def.driver_y, -1000, 1000), fix(config.driver_z, def.driver_z, -1000, 1000);
+        fix(config.driver_yaw, def.driver_yaw, -360, 360), fix(config.driver_roll, def.driver_roll, -360, 360);
         fix(config.exit_side_cm, def.exit_side_cm, 0, 2000);
+        fix(config.fov_start, def.fov_start, 0, 60), fix(config.fov_full, def.fov_full, 40, 200), fix(config.fov_boost, def.fov_boost, 0, 30);
+        fix(config.fov_cap, def.fov_cap, 100, 170), fix(config.fov_kick, def.fov_kick, 0, 15);
+        fix(config.lean_max, def.lean_max, 0, 15), fix(config.lean_from, def.lean_from, 0, 60);
+        fix(config.seat_range_cm, def.seat_range_cm, 100, 1500), fix(config.seat_walk_ms, def.seat_walk_ms, 300, 3000);
+        fix(config.car_interp_ms, def.car_interp_ms, 50, 500), fix(config.car_stale_s, def.car_stale_s, 2, 30);
+        fix(config.autosave_quiet_s, def.autosave_quiet_s, 1, 10);
+        if (config.cam_smooth != "soft" && config.cam_smooth != "bal" && config.cam_smooth != "sharp") config.cam_smooth = def.cam_smooth;
+        if (config.fov_full <= config.fov_start) config.fov_full = config.fov_start + 1; // кривая от start до full — не нулевой и не обратный интервал
         fix(config.sim_loss_percent, def.sim_loss_percent, 0, 100);
         fix(config.drive_probe_throttle, def.drive_probe_throttle, -1, 1), fix(config.drive_probe_steer, def.drive_probe_steer, -1, 1);
         if (config.port == 0) config.port = Coop::DefaultPort;
@@ -768,6 +803,12 @@ namespace Net
     void send_loot(Coop::PacketId id, const Coop::LootBody& body) { send_body(id, body); }
     void send_door(Coop::PacketId id, const Coop::DoorBody& body) { send_body(id, body); }
     void send_garage_door(Coop::PacketId id, const Coop::GarageDoorBody& body) { send_body(id, body); }
+    bool send_gesture(uint8_t index)
+    {
+        if (index >= Coop::GestureMax) return false;
+        send_body(Coop::GestureEvent, Coop::GestureBody{index});
+        return true;
+    }
     void send_quirk_set(const Coop::QuirkSetBody& body) { send_body(Coop::QuirkSet, body); }
     void send_quirk_cure(const Coop::QuirkBody& body) { send_body(Coop::QuirkCure, body); }
     void send_quirk_know(const Coop::QuirkKnowBody& body) { send_body(Coop::QuirkKnow, body); }
